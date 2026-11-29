@@ -4,8 +4,9 @@
 //   package.loadlib(<mod>\Native\PatrolSnow.dll, "patrol_snow")()
 // It takes no arguments and returns nothing; the job and the answer go through three small files in
 // %LOCALAPPDATA%, named like the mod's other saved files: Ski-E-O-Mod-<mod folder>-snow.job / .bin / .status.
-//   .job    "SKSN", u32 2, u64 SnowStateCache address, u64 its class address, u32 count (1..64), u32 0,
-//           then count x (f64 x, f64 y)   - world position in cm
+//   .job    "SKSN", u32 version, u64 SnowStateCache address, u64 its class address, u32 count, u32 0,
+//           then count x (f64 x, f64 y)   - world position in cm. Version 2: count 1..64; version 3: 1..1024.
+//           Every call costs a few file operations whatever the count, so the patrol sends big batches.
 //   .bin    per point 4 x f32: ready (1 or 0), packed cm, fresh cm, cell size cm
 //   .status one line: "ok" or why the sampler is off (it is written when it changes)
 // It only READS the game's memory, only on the game thread, and only after four exact fingerprints of the
@@ -16,7 +17,7 @@
 //
 // Build (from this folder; the same recipe as the other SkiEO mods' DLLs):
 //   clang --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin
-//         -mno-stack-arg-probe -c patrol_snow.c
+//         -mno-stack-arg-probe -c patrol_snow.c -o patrol_snow.obj
 //   llvm-dlltool -m i386:x86-64 -d kernel32.def -l kernel32.lib
 //   lld-link /dll /nodefaultlib /entry:DllMain /out:PatrolSnow.dll patrol_snow.obj kernel32.lib
 #include "patrol_snow_core.h"
@@ -192,7 +193,8 @@ __declspec(dllexport) int patrol_snow(void *lua_state) {
     if (ok) {
         ps_memcpy(&version, payload + 4, 4); ps_memcpy(&owner, payload + 8, 8); ps_memcpy(&cls, payload + 16, 8);
         ps_memcpy(&declared, payload + 24, 4); ps_memcpy(&reserved, payload + 28, 4);
-        ok = !ps_memcmp(payload, "SKSN", 4) && version == 2 && declared >= 1 && declared <= SNOW_MAX_SAMPLES
+        unsigned most = version == 2 ? 64 : SNOW_MAX_SAMPLES;
+        ok = !ps_memcmp(payload, "SKSN", 4) && (version == 2 || version == 3) && declared >= 1 && declared <= most
             && !reserved && got == 32 + declared * 16 && owner && cls;
         count = declared;
     }

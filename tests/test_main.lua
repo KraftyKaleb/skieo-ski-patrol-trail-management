@@ -110,12 +110,13 @@ local function straight(x0, z0, length, drop, y)
     return curves
 end
 local function wrap(value) return {get = function() return value end} end
--- AdditionalCurves crashes UE4SS 4.0 on CL8198 (null element property) the
--- moment anything iterates or indexes it, so any access here fails the test.
+-- AdditionalCurves crashed UE4SS 4.0 on CL8198 when iterated with ForEach, so the patrol only reads it by
+-- length and index; ForEach (or get) fails the test.
 local touched_additional = false
 local function array(items)
-    local function touch() touched_additional = true; error('AdditionalCurves must not be read') end
-    return {ForEach = touch, get = touch, __items = items}
+    local function touch() touched_additional = true; error('AdditionalCurves must not be iterated') end
+    return setmetatable({ForEach = touch, get = touch}, {__len = function() return #items end,
+        __index = function(_, i) return items[i] end})
 end
 local trails = {}
 local function add_trail(id, name, curves, extra)
@@ -161,8 +162,8 @@ package.loadlib = function(path, symbol)
         local f = assert(io.open(NATIVE_STATE .. '.job', 'rb'))
         local bytes = f:read('a'); f:close()
         local magic, version, owner, cls, count, reserved, offset = string.unpack('<c4I4I8I8I4I4', bytes)
-        assert(magic == 'SKSN' and version == 2 and owner == snow_cache:GetAddress() and cls == 0x9000)
-        assert(count >= 1 and count <= 64 and reserved == 0 and #bytes == 32 + count * 16, 'job size')
+        assert(magic == 'SKSN' and version == 3 and owner == snow_cache:GetAddress() and cls == 0x9000)
+        assert(count >= 1 and count <= 1024 and reserved == 0 and #bytes == 32 + count * 16, 'job size')
         local out = {}
         for _ = 1, count do
             local x, y
@@ -254,6 +255,7 @@ assert(closed(5) and not closed(1) and not closed(2) and not closed(3), 'thin co
 assert(not closed(6) and Patrol.runs['6@0,500'] and not Patrol.runs['6@0,500'].mem.owned, 'a run with no switches on is never closed')
 assert(logged('"Low Traverse" closed: thin snow from 0 m to [%d]+ m down the run %(15 cm at the thinnest%)'), 'closure logged')
 assert(jobs >= 5, 'snow sampled through the loader DLL')
+assert(#Patrol.runs['1@0,0'].trail.curves == 4, 'every segment read')
 local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
 
@@ -526,4 +528,4 @@ UEHELPERS_NONE = true
 package.loaded.UEHelpers = nil
 pump(1, 0.1)
 assert(not logged('error:'), 'no errors logged')
-assert(not touched_additional, 'AdditionalCurves was read (crashes the game on CL8198)')
+assert(not touched_additional, 'AdditionalCurves was iterated (crashed the game on CL8198)')

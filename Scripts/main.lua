@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.4.0'
+local VERSION = '0.4.1'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -298,7 +298,7 @@ local function advance_sampling(refresh)
     if not Patrol.cfg.thin_cover then Patrol.sampling = nil; return end
     local budget = Patrol.cfg.snow_points_per_tick
     -- After F10 every run is read: a quick look first (deep runs are finished there), in bigger pieces.
-    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget = math.max(budget, 64) end
+    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget = math.max(budget, 1024) end
     while budget > 0 do
         local s = Patrol.sampling
         if s and (Patrol.runs[s.key] ~= s.run or s.run.signature ~= s.signature) then s = nil; Patrol.sampling = nil end
@@ -323,13 +323,21 @@ local function advance_sampling(refresh)
         if not run.order then plan_reading(run) end
         local total = #run.order
         local limit = (s.full or s.pos > run.coarse_n) and total or run.coarse_n
-        local n = math.min(budget, limit - s.pos + 1, 64)
+        local n = math.min(budget, limit - s.pos + 1, Native.snow_batch())
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
         -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).
+        -- Asking the game is a function call per point, so the first reading of a big batch stops asking after
+        -- a few milliseconds and leaves the rest of the batch for the next check.
         local inside = {}
-        for _, p in ipairs(slice) do
+        local asked_from = os.clock()
+        for i, p in ipairs(slice) do
             if p.inside == nil then
+                if i > 1 and os.clock() - asked_from > 0.003 then
+                    for j = #slice, i, -1 do slice[j] = nil end
+                    n = i - 1
+                    break
+                end
                 local answer = Native.in_corridor(run.trail.id, p.x, p.y, p.z)
                 p.inside = answer == nil and 'unknown' or answer
             end

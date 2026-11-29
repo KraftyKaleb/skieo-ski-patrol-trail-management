@@ -71,7 +71,7 @@ static int layouts_supported(const layout_t *layouts, unsigned n, const uint8_t 
     return 0;
 }
 
-#define SNOW_MAX_SAMPLES 64
+#define SNOW_MAX_SAMPLES 1024   /* per call (job version 3); version 2 jobs hold at most 64 */
 /* One result per sample: {ready, packed cm, fresh cm, cell size cm}. Returns an error string, or 0 when the
    cache was read (individual points may still be not ready). */
 static const char *sample_snow(const uint8_t *cache, uint64_t expected_class, const double *xy, unsigned count,
@@ -93,6 +93,7 @@ static const char *sample_snow(const uint8_t *cache, uint64_t expected_class, co
     if (n < 0 || n > 2048 || capacity < n || capacity > 4096 || bits < n || bits > 4096
         || !readable(entries, (size_t)n * stride) || !readable(allocated, ((size_t)bits + 31) / 32 * 4))
         return "snow tile map invalid";
+    int32_t last_entry = -1, last_tx = 0, last_ty = 0;
     for (unsigned s = 0; s < count; s++) {
         double x = xy[s * 2], y = xy[s * 2 + 1];
         if (!fin_d(x) || !fin_d(y)) continue;
@@ -100,12 +101,17 @@ static const char *sample_snow(const uint8_t *cache, uint64_t expected_class, co
         double gy = (y - bounds[1]) / (bounds[3] - bounds[1]) * tiles * 64;
         if (gx < 0 || gy < 0 || gx >= tiles * 64 || gy >= tiles * 64) continue;
         int32_t ix = (int32_t)gx, iy = (int32_t)gy, tx = ix / 64, ty = iy / 64;   /* gx, gy >= 0: truncation = floor */
-        for (int32_t i = 0; i < n; i++) {
+        /* Points along a run mostly fall in the tile of the point before, so that tile's entry is tried first. */
+        int32_t start = 0;
+        if (last_entry >= 0 && last_tx == tx && last_ty == ty) start = last_entry;
+        for (int32_t k = 0; k < n; k++) {
+            int32_t i = (start + k) % n;
             if (!(allocated[i / 32] & (1U << (i % 32)))) continue;
             const uint8_t *entry = entries + (size_t)i * stride;
             int32_t key[2], length; const float *samples;
             ps_memcpy(key, entry, 8);
             if (key[0] != tx || key[1] != ty) continue;
+            last_entry = i; last_tx = tx; last_ty = ty;
             ps_memcpy(&samples, entry + 8, 8); ps_memcpy(&length, entry + 16, 4);
             if (length != 4096 || !entry[ready_offset] || !readable(samples, 4096 * 32)) break;
             const float *pixel = (const float *)((const uint8_t *)samples + ((iy % 64) * 64 + ix % 64) * 32);

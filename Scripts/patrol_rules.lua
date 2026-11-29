@@ -14,8 +14,9 @@ Rules.DEFAULTS = {
     runs_per_tick = 2,
     -- The heavy work is spread over this many checks: reading runs in one, snow in the next, then a rest.
     spread = 3,
-    -- Snow points read per check (about 0.15 ms each; a run has up to 64).
-    snow_points_per_tick = 32,
+    -- Snow points read per check. A call to the reader costs a few file operations whatever its size, so
+    -- points are read in big batches (a run has up to 640 points; after F10 up to 1024 a check).
+    snow_points_per_tick = 256,
     -- A cross-section of the run is read every this many metres (more apart on long runs, see snow_stations).
     snow_sample_spacing_m = 10,
     -- Snow is read at up to this many cross-sections along a run.
@@ -27,9 +28,9 @@ Rules.DEFAULTS = {
     -- A cross-section is skiable when some lane this wide across it has enough snow; its depth is that lane's.
     -- So a thin edge, a dug-out spot by a lift or a hut beside the run never closes the run by itself.
     snow_lane_m = 5,
-    -- Try reading every segment of a run (AdditionalCurves). Off: only the first segment is read, because
-    -- reading the others crashed the game on CL8198 with UE4SS 4.0 in an earlier version. Experimental.
-    read_all_segments = false,
+    -- Read every segment of a run (AdditionalCurves), by length and index. false: only the first segment, as
+    -- before 0.4.1 (reading them with ForEach crashed the game on CL8198; this way passed on CL8239).
+    read_all_segments = true,
     -- F10 shows a dot on the run at every station (a widget on the screen, nothing is spawned in the world).
     snow_overlay = true,
     snow_edge_offset_m = 3,

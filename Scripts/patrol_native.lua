@@ -325,6 +325,12 @@ end
 -- Samples up to 64 positions. Returns one entry per point:
 -- {total, packed, fresh} in cm, or false where the cache has no data.
 Native.snow_timing = {count = 0, total = 0, max = 0, dll_total = 0, dll_max = 0}
+-- Points per call. Each call costs a few file operations however many points it carries, so the reader takes up
+-- to 1024 at once (job version 3). A reader from before 0.4.1 only knows version 2 (64 points): when it turns a
+-- job down, the patrol goes back to that.
+local job = {version = 3, most = 1024}
+function Native.snow_batch() return job.most end
+
 function Native.sample_snow(points)
     if #points == 0 or not Native.snow_available() then return nil end
     local started = os.clock()
@@ -333,8 +339,8 @@ function Native.sample_snow(points)
     if not cache_object or not valid(cls) then return nil end
     local ok, rows = pcall(function()
         local batch = {}
-        for i = 1, math.min(64, #points) do batch[i] = points[i] end
-        local parts = {string.pack('<c4I4I8I8I4I4', 'SKSN', 2, cache_object:GetAddress(), cls:GetAddress(), #batch, 0)}
+        for i = 1, math.min(job.most, #points) do batch[i] = points[i] end
+        local parts = {string.pack('<c4I4I8I8I4I4', 'SKSN', job.version, cache_object:GetAddress(), cls:GetAddress(), #batch, 0)}
         for _, p in ipairs(batch) do parts[#parts + 1] = string.pack('<dd', p.x, p.y) end
         local files = sampler.files
         local f = assert(io.open(files.job, 'wb'))
@@ -356,6 +362,10 @@ function Native.sample_snow(points)
         f = io.open(files.out, 'rb')
         if not f then
             status = read_status()
+            if status == 'error: bad job file' and job.version == 3 then
+                job.version, job.most = 2, 64              -- an older reader: smaller batches from now on
+                return nil
+            end
             if status and status:find('^unsupported') then
                 sampler.state, sampler.reason = 'unsupported', "the snow reader doesn't recognise this game build"
                 sampler.detail = status

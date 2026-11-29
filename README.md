@@ -27,9 +27,8 @@ more of new snow (wet snow).
 
 **Steepness** is measured from the run's own geometry: the steepest average pitch
 over any 20 m section. The game's difficulty rating is used too, where it's
-available. Only a run's **first segment** is measured: reading the rest of a
-multi-segment run crashes the game on build CL8198 with UE4SS 4.0. (`read_all_segments = true` in
-`config.lua` tries it the way SnowblowersPlus does; experimental.)
+available. Every segment of a run is measured (`read_all_segments = false` in `config.lua` goes back
+to the first segment only, as before 0.4.1).
 
 **How snow is read.** A cross-section of the run is read every 10 m, with 5 points spread across the run's
 own width (the game's corridor width). Points the game says are outside the run are left out. A
