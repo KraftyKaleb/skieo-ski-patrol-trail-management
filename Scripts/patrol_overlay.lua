@@ -16,13 +16,26 @@ end
 
 function Overlay.active() return S.widget ~= nil end
 
--- Drop everything without calling into any object (the world it lived in may be gone).
-function Overlay.forget() S = {} end
+-- The widget is referenced only from Lua, which doesn't keep a UObject alive: the engine's garbage collector
+-- (about once a minute) freed it under the dots and the game crashed. With the C++ mod (PatrolCore) the widget is
+-- put in the root set while it is shown, so the collector leaves it and its dots alone.
+local function keep(address, on)
+    if address and type(PatrolCoreRoot) == 'function' then pcall(PatrolCoreRoot, address, on and 1 or 0) end
+end
+
+-- Drop everything without calling into the widget (the world it lived in may be gone). A rooted widget can't
+-- have been freed, so it is only let go of.
+function Overlay.forget()
+    local rooted = S.rooted
+    S = {}
+    keep(rooted, false)
+end
 
 function Overlay.hide()
-    local w = S.widget
+    local w, rooted = S.widget, S.rooted
     S = {}
     if valid(w) then pcall(function() w:RemoveFromParent() end) end
+    keep(rooted, false)
 end
 
 local function color_of(st, cfg)
@@ -50,6 +63,8 @@ function Overlay.show(world, world_address, stations, cfg, collect)
     if not (valid(lib) and valid(layout) and valid(user_class)) then return 0, 'UMG classes not found' end
     local widget = lib:Create(world, user_class, pc)
     if not valid(widget) then return 0, 'could not create a widget' end
+    local rooted = type(PatrolCoreRoot) == 'function' and widget:GetAddress() or nil
+    keep(rooted, true)
     local ok, failure = pcall(function()
         local tree = widget.WidgetTree
         if not valid(tree) then error('the widget has no widget tree') end
@@ -65,13 +80,14 @@ function Overlay.show(world, world_address, stations, cfg, collect)
             button:SetVisibility(1)
             dots[i] = {button = button, slot = slot, on = false}
         end
-        S = {widget = widget, dots = dots, stations = stations, world = world_address, pc = pc, layout = layout,
+        S = {widget = widget, rooted = rooted, dots = dots, stations = stations, world = world_address, pc = pc, layout = layout,
              cfg = cfg, collect = collect, until_clock = os.clock() + 120, next_sync = os.clock() + 4}
         pcall(function() widget:SetVisibility(3) end)
         widget:AddToViewport(60)
     end)
     if not ok then
         pcall(function() widget:RemoveFromParent() end)
+        keep(rooted, false)
         S = {}
         return 0, tostring(failure)
     end
@@ -86,7 +102,7 @@ local function step()
         if S.world == Patrol.world and Patrol.clock then Overlay.hide() else Overlay.forget() end
         return
     end
-    if not (valid(S.widget) and valid(S.pc)) then S = {}; return end
+    if not (valid(S.widget) and valid(S.pc)) then Overlay.forget(); return end
     if S.collect and os.clock() >= S.next_sync then
         stage = 'collect'
         S.next_sync = os.clock() + 4

@@ -10,6 +10,10 @@
 //       points: string.pack('<dd', x, y) per point, world position in cm. UE4SS's get_string measures a string
 //       with strlen, so for binary data only its address is used and the length comes from count.
 //       answer: per point 4 x f32 (ready 1 or 0, packed cm, fresh cm, cell size cm), or nil with the status.
+//   PatrolCoreRoot(object address, keep)  -> true
+//       keep 1: puts the object in the root set, so the engine's garbage collector leaves it (and everything it
+//       references) alone; keep 0 takes it out again. Lua can't hold a UObject alive: the snow dots widget is
+//       only referenced from Lua, so without this the collector freed it under the overlay and the game crashed.
 //
 // The reading itself is the same as PatrolSnow.dll's (patrol_snow_core.h): it only READS the game's memory, on
 // the game thread (it is called from Lua), and only after four exact fingerprints of the game's own snow cache
@@ -30,7 +34,7 @@
 // and copy main.dll to <mod folder>/dlls/main.dll.
 #include "../patrol_snow_core.h"
 
-#define PATROL_CORE_VERSION "0.1.1"
+#define PATROL_CORE_VERSION "0.1.2"
 #define PATROL_CORE_MAX 16384           // points per call
 
 typedef unsigned short wch;
@@ -86,6 +90,9 @@ W string_view *lua_get_string(const lua_t *, string_view *, int)
     UE("?get_string@Lua@LuaMadeSimple@RC@@QEBA?AV?$basic_string_view@DU?$char_traits@D@std@@@std@@H@Z");
 W void lua_push_string(const lua_t *, const char *, size_t) UE("?set_string@Lua@LuaMadeSimple@RC@@QEBAXPEBD_K@Z");
 W void lua_push_nil(const lua_t *) UE("?set_nil@Lua@LuaMadeSimple@RC@@QEBAXXZ");
+W void lua_push_bool(const lua_t *, unsigned char) UE("?set_bool@Lua@LuaMadeSimple@RC@@QEBAX_N@Z");
+W void object_set_root(void *) UE("?SetRootSet@UObject@Unreal@RC@@QEAAXXZ");
+W void object_clear_root(void *) UE("?ClearRootSet@UObject@Unreal@RC@@QEAAXXZ");
 
 // ---- the fingerprint check, shared with PatrolSnow.dll
 static char g_status[96] = "not checked yet";
@@ -155,6 +162,22 @@ static int lua_snow(const lua_t *lua) {
     return 2;
 }
 
+// PatrolCoreRoot(object address, keep 1 or 0) -> true, or false when the call was wrong
+static int lua_root(const lua_t *lua) {
+    int ok = 0;
+    if (lua_stack_size(lua) == 2) {
+        void *object = (void *)(size_t)lua_get_integer(lua, 1);
+        int64_t keep = lua_get_integer(lua, 1);
+        if (object && readable(object, 0x30)) {
+            if (keep) object_set_root(object); else object_clear_root(object);
+            ok = 1;
+        }
+    }
+    drop_arguments(lua);
+    lua_push_bool(lua, (unsigned char)ok);
+    return 1;
+}
+
 static void name_string(msvc_string *s, const char *name) {
     size_t n = text_length(name);
     memset(s, 0, sizeof(*s));
@@ -172,6 +195,7 @@ static void on_lua_start(mod_t *mod, lua_t *lua, lua_t *main_lua, lua_t *async_l
     (void)mod; (void)main_lua; (void)async_lua; (void)hook_lua;
     add_function(lua, "PatrolCoreInfo", lua_info);
     add_function(lua, "PatrolCoreSnow", lua_snow);
+    add_function(lua, "PatrolCoreRoot", lua_root);
 }
 
 // sizeof(RC::CppUserModBase) is 192 (vtable pointer, a vector, five wide strings); the room is generous.

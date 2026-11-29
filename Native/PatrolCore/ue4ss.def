@@ -10,3 +10,6 @@ EXPORTS
 ?get_string@Lua@LuaMadeSimple@RC@@QEBA?AV?$basic_string_view@DU?$char_traits@D@std@@@std@@H@Z
 ?set_string@Lua@LuaMadeSimple@RC@@QEBAXPEBD_K@Z
 ?set_nil@Lua@LuaMadeSimple@RC@@QEBAXXZ
+?set_bool@Lua@LuaMadeSimple@RC@@QEBAX_N@Z
+?SetRootSet@UObject@Unreal@RC@@QEAAXXZ
+?ClearRootSet@UObject@Unreal@RC@@QEAAXXZ
