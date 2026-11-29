@@ -121,6 +121,8 @@ local function inject(w)
 
     if not place(w, root) then return false end
     P.owner, P.root, P.note, P.box = w, root, note, box
+    P.owner_address = w:GetAddress()
+    P.last_failure = nil
     P.name, P.status = nil, nil
     P.shown_text, P.shown_tone, P.shown_key, P.shown_states = nil, nil, nil, nil
     pcall(Panel.refresh)
@@ -140,6 +142,9 @@ function Panel.refresh()
     if not valid(w) or not valid(P.note) then return end
     local name = trail_name(w)
     P.name = name
+    -- When the panel moves to another run its switches wait a few frames before they are shown, so they never
+    -- show the previous run's settings while the game is still changing the panel over.
+    if name ~= P.last_name then P.last_name = name; P.settle = frame + 3 end
     -- The game's own status line ("Closed: not enough snow", ...).
     local game_status
     pcall(function() game_status = w.TrailStatusLabel:GetText():ToString() end)
@@ -151,7 +156,12 @@ function Panel.refresh()
         P.note:SetText(FText(text))
         P.note:SetColorAndOpacity({SpecifiedColor = TONE[status.tone] or C.dim, ColorUseRule = 0})
     end
-    -- The switches: only for a single known run.
+    -- The switches: only for a single known run, and not while the panel is changing over.
+    if frame < (P.settle or 0) then
+        P.box:SetVisibility(1)
+        P.shown_states = nil
+        return
+    end
     local states = {}
     for _, t in ipairs(P.toggles) do states[#states + 1] = (status.allowed and status.allowed[t.id]) and '1' or '0' end
     states = (status.key or '') .. ':' .. table.concat(states)
@@ -174,41 +184,117 @@ end
 
 local function click(toggle)
     local status = P.status
-    if not status or not status.key then return end
+    if not status or not status.key or frame < (P.settle or 0) then return end
     local now_on = status.allowed and status.allowed[toggle.id]
     if Panel.Patrol.set_allowed(status.key, toggle.id, not now_on) then Panel.refresh() end
 end
 
--- Every frame: a click lasts one frame. Cheap while the panel is closed.
+-- The panel widgets of the current resort, found on the game thread (no new-object callback: those can
+-- fire on a loading thread while Lua runs here). Panels of the same resort come first.
+local function candidates()
+    local list = {}
+    local ok_find, found = pcall(FindAllOf, 'TrailEditWidget')
+    if not ok_find then return list end
+    local world = Panel.Patrol.world
+    for _, o in ipairs(found or {}) do
+        local ok, info = pcall(function()
+            if not valid(o) or o:GetFullName():find('Default__', 1, true) then return nil end
+            local same = false
+            local w = o:GetWorld()
+            if valid(w) and world then same = w:GetAddress() == world end
+            local visible = false
+            pcall(function() visible = o:IsVisible() == true end)
+            return {object = o, address = o:GetAddress(), same = same, shown = visible}
+        end)
+        if ok and info then list[#list + 1] = info end
+    end
+    table.sort(list, function(a, b) return a.same and not b.same end)
+    return list
+end
+
+-- Every frame: a click lasts one frame. Cheap while the panel is closed. Nothing here touches a game
+-- object while there is no running resort (main menu, loading): a widget of the previous resort may be gone.
 function Panel.poll()
     frame = frame + 1
+    if not Panel.Patrol.clock then
+        P.away = true
+        return
+    end
+    if P.away then
+        -- Back in a resort: the panel in use belonged to the old one and may be gone; don't touch it. A panel that
+        -- is still alive and still holds our section is recognised again by its address (see `sections`).
+        P.away = false
+        P.owner, P.toggles, P.owner_address = nil, {}, nil
+    end
     local w = P.owner
-    if not valid(w) then
+    if not P.sections then P.sections = {} end
+    local active = valid(w) and shown(w)
+    if active and frame % 20 == 0 and Panel.Patrol.world then
+        -- A panel of the previous resort can stay alive and "visible" in memory after a reload. If the one
+        -- in use does not belong to the running resort, let go of it so the search below finds the new one.
+        local same = false
+        pcall(function()
+            local ww = w:GetWorld()
+            same = valid(ww) and ww:GetAddress() == Panel.Patrol.world
+        end)
+        if not same then
+            P.owner, active = nil, false
+            for _, t in ipairs(P.toggles or {}) do t.was = false end
+        end
+    end
+    if not active and P.owner ~= nil then
+        -- The panel was just closed (or is being torn down by the game). Let go of it and leave every panel
+        -- object alone for a couple of seconds: calling into a widget the game is destroying can crash.
         P.owner = nil
-        if frame % 15 ~= 0 then return end
-        local candidate = Panel.new_panel
-        Panel.new_panel = nil
-        if not valid(candidate) and frame % 900 == 0 then
-            -- The notification can be missed (mod loaded late): look for it now and then.
-            for _, o in ipairs(FindAllOf('TrailEditWidget') or {}) do
-                if valid(o) and not o:GetFullName():find('Default__', 1, true) then candidate = o break end
+        P.quiet_until = frame + 10     -- the probe showed one panel widget, reused for every run: a short wait is enough
+        for _, t in ipairs(P.toggles or {}) do t.was = false end
+        w = nil
+    end
+    if not active then
+        -- There is no panel in use. A panel of the previous resort can stay in memory for a while, so every
+        -- little while look for the panel that is on screen now and use that one.
+        if frame % 5 == 0 and frame >= (P.quiet_until or 0) then
+            for _, c in ipairs(candidates()) do
+                if c.shown then     -- only a panel that is open: a hidden one would be found and lost again and again
+                    if c.address == P.owner_address and valid(P.root) then
+                        w = c.object
+                        P.owner = w
+                        pcall(function() P.box:SetVisibility(1) end)     -- not the previous run's switches
+                        P.shown_states, P.last_name = nil, nil
+                    else
+                        local saved = P.sections[c.address]
+                        if saved and valid(saved.root) and valid(saved.note) and valid(saved.box) then
+                            P.owner, P.root, P.note, P.box, P.toggles = c.object, saved.root, saved.note, saved.box, saved.toggles
+                            P.owner_address, P.name, P.status = c.address, nil, nil
+                            pcall(function() P.box:SetVisibility(1) end)     -- not the previous run's switches
+                            P.shown_states, P.last_name = nil, nil
+                            w = c.object
+                        else
+                            local ok, injected = pcall(inject, c.object)
+                            if ok and injected then
+                                P.sections[c.address] = {root = P.root, note = P.note, box = P.box, toggles = P.toggles}
+                                w = c.object
+                            else
+                                local note = tostring(ok and 'the panel is not ready yet' or injected)
+                                if note ~= P.last_failure then
+                                    P.last_failure = note
+                                    Panel.Patrol.log('trail panel: could not add the section (' .. note .. ')')
+                                end
+                            end
+                        end
+                    end
+                    if valid(w) and shown(w) then break end
+                end
             end
         end
-        if not valid(candidate) then return end
-        local ok, injected = pcall(inject, candidate)
-        if not (ok and injected) then
-            if not ok then Panel.Patrol.log('trail panel: ' .. tostring(injected)) end
-            Panel.new_panel = candidate      -- not built yet: try again shortly
+        if not (valid(w) and shown(w)) then
+            for _, t in ipairs(P.toggles) do t.was = false end
+            P.name = nil
+            return
         end
-        return
-    end
-    if not shown(w) then
-        for _, t in ipairs(P.toggles) do t.was = false end
-        P.name = nil
-        return
     end
     -- The panel shows another run, or the patrol may have changed something.
-    if frame % 15 == 0 or trail_name(w) ~= P.name then
+    if frame % 15 == 0 or frame == P.settle or trail_name(w) ~= P.name then
         local ok, failure = pcall(Panel.refresh)
         if not ok and frame % 600 == 0 then Panel.Patrol.log('trail panel: ' .. tostring(failure)) end
     end
@@ -229,12 +315,9 @@ end
 
 function Panel.install(Patrol)
     Panel.Patrol = Patrol
-    if type(LoopInGameThreadAfterFrames) ~= 'function' or type(StaticConstructObject) ~= 'function' then
+    if type(LoopInGameThreadAfterFrames) ~= 'function' or type(StaticConstructObject) ~= 'function' or type(FindAllOf) ~= 'function' then
         error('this UE4SS has no LoopInGameThreadAfterFrames / StaticConstructObject')
     end
-    pcall(function()
-        NotifyOnNewObject('/Script/SkiResortSimulator.TrailEditWidget', function(w) Panel.new_panel = w end)
-    end)
     LoopInGameThreadAfterFrames(1, function()
         local ok, failure = pcall(Panel.poll)
         if not ok and frame % 600 == 0 then Patrol.log('trail panel: ' .. tostring(failure)) end
