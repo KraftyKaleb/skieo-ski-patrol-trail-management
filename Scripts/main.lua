@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.4.2'
+local VERSION = '0.4.3'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -328,10 +328,9 @@ local function advance_sampling(refresh)
         if not run.order then plan_reading(run) end
         local total = #run.order
         local limit = (s.full or s.pos > run.coarse_n) and total or run.coarse_n
-        -- As many points as should fit in the time left, from what a point has cost so far.
-        local fit = math.max(16, math.floor((budget_ms - used_ms()) / (Patrol.snow_point_ms or 0.1)))
-        local n = math.min(budget, fit, limit - s.pos + 1, Native.snow_batch())
-        local chunk_started = os.clock()
+        -- Batches of up to 512 points: a call to the reader costs about the same whatever its size, so batches are
+        -- never made smaller to fit the time left (that only adds calls); the loop stops once the time is used.
+        local n = math.min(budget, limit - s.pos + 1, Native.snow_batch(), 512)
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
         -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).
@@ -361,10 +360,6 @@ local function advance_sampling(refresh)
             for i = 1, n do rows[i] = false end
         end
         budget = budget - n
-        if n > 0 then
-            local cost = (os.clock() - chunk_started) * 1000 / n
-            Patrol.snow_point_ms = math.max(0.002, (Patrol.snow_point_ms or cost) * 0.7 + cost * 0.3)
-        end
         if not rows then
             run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick + refresh
             Patrol.sampling = nil
