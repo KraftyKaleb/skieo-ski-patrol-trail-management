@@ -270,7 +270,8 @@ function Rules.sample_points(points, spacing_m, limit, opts)
         for k, off in ipairs(offsets) do
             -- The normal (nx, ny) points to the left of the direction of travel.
             flat[#flat + 1] = {x = at.x + at.nx * -off, y = at.y + at.ny * -off, z = at.z, station = i, lane = k,
-                offset = off, side = off < 0 and -1 or (off > 0 and 1 or 0), along = at.along, width = at.w}
+                offset = off, side = off < 0 and -1 or (off > 0 and 1 or 0), along = at.along, width = at.w,
+                outer = #offsets > 1 and (k == 1 or k == #offsets) or nil}
         end
     end
     return flat

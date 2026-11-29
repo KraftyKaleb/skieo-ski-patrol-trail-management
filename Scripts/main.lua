@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.4.3'
+local VERSION = '0.4.4'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -334,10 +334,13 @@ local function advance_sampling(refresh)
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
         -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).
+        -- Only the two outer points of a cross-section are asked: the inner ones lie well inside the corridor
+        -- width, and each question is a call into the game (about 0.1 ms), which made the first reading slow.
         -- Asking the game is a function call per point, so the first reading of a big batch stops asking when the
         -- check's time is used and leaves the rest of the batch for the next check.
         local inside = {}
         for i, p in ipairs(slice) do
+            if p.inside == nil and not p.outer then p.inside = 'assumed' end
             if p.inside == nil then
                 if i > 1 and used_ms() >= budget_ms then
                     for j = #slice, i, -1 do slice[j] = nil end
