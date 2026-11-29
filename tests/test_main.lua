@@ -502,10 +502,10 @@ assert(Patrol.cfg.units == 'auto')
 -- whole run goes in one call.
 do
     local calls, biggest = 0, 0
-    PatrolCoreInfo = function() return 'PatrolCore 0.1.0', 'ok' end
-    PatrolCoreSnow = function(owner, cls, points)
+    PatrolCoreInfo = function() return 'PatrolCore 0.1.1', 'ok' end
+    PatrolCoreSnow = function(owner, cls, count, points)
         assert(owner == snow_cache:GetAddress() and cls == 0x9000, 'cache and class addresses')
-        assert(type(points) == 'string' and #points % 16 == 0 and #points > 0, 'packed points')
+        assert(type(points) == 'string' and #points == count * 16 and count > 0, 'packed points and their count')
         calls, biggest = calls + 1, math.max(biggest, #points // 16)
         local out = {}
         for i = 1, #points // 16 do
@@ -521,10 +521,10 @@ do
     keys.F9(); pump(1, 0.1)
     assert(jobs == jobs_before, 'no file jobs with the C++ reader')
     assert(calls > 0 and biggest > 0, 'the C++ reader was used')
-    assert(logged('Snow reader: PatrolCore') and logged('available %(PatrolCore 0.1.0: ok%)'), 'report names the C++ reader')
+    assert(logged('Snow reader: PatrolCore') and logged('available %(PatrolCore 0.1.1: ok%)'), 'report names the C++ reader')
     assert(logged('"Low Traverse": .* cover 120 cm'), 'cover read through the C++ reader')
     -- An unsupported build, as the C++ reader sees it.
-    PatrolCoreInfo = function() return 'PatrolCore 0.1.0', 'unsupported: this game build\'s snow cache layout is not recognised' end
+    PatrolCoreInfo = function() return 'PatrolCore 0.1.1', 'unsupported: this game build\'s snow cache layout is not recognised' end
     logs = {}
     Patrol = start()
     pump(2, 0.1)

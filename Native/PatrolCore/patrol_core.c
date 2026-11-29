@@ -4,9 +4,11 @@
 // that read the game's snow inside the game, in one call per batch, with no files in between:
 //
 //   PatrolCoreInfo()                      -> "PatrolCore <version>", status ("ok" / "unsupported: ..." )
-//   PatrolCoreSnow(cache, class, points)  -> answer, status
+//   PatrolCoreSnow(cache, class, count, points) -> answer, status
 //       cache, class: the addresses of the SnowStateCache object and of its class (UE4SS GetAddress()).
-//       points: string.pack('<dd', x, y) per point, world position in cm, 1..PATROL_CORE_MAX points.
+//       count: how many points (1..PATROL_CORE_MAX).
+//       points: string.pack('<dd', x, y) per point, world position in cm. UE4SS's get_string measures a string
+//       with strlen, so for binary data only its address is used and the length comes from count.
 //       answer: per point 4 x f32 (ready 1 or 0, packed cm, fresh cm, cell size cm), or nil with the status.
 //
 // The reading itself is the same as PatrolSnow.dll's (patrol_snow_core.h): it only READS the game's memory, on
@@ -28,7 +30,7 @@
 // and copy main.dll to <mod folder>/dlls/main.dll.
 #include "../patrol_snow_core.h"
 
-#define PATROL_CORE_VERSION "0.1.0"
+#define PATROL_CORE_VERSION "0.1.1"
 #define PATROL_CORE_MAX 16384           // points per call
 
 typedef unsigned short wch;
@@ -107,27 +109,29 @@ static int lua_info(const lua_t *lua) {
     return 2;
 }
 
-// PatrolCoreSnow(cache address, class address, packed points) -> answer or nil, status
+// PatrolCoreSnow(cache address, class address, count, packed points) -> answer or nil, status
 static double g_xy[PATROL_CORE_MAX * 2];
 static float g_out[PATROL_CORE_MAX][4];
 static int lua_snow(const lua_t *lua) {
     const char *failure = 0;
     unsigned count = 0;
     uint64_t owner = 0, cls = 0;
-    if (lua_stack_size(lua) != 3) failure = "error: PatrolCoreSnow takes 3 arguments";
+    if (lua_stack_size(lua) != 4) failure = "error: PatrolCoreSnow takes 4 arguments";
     else {
         owner = (uint64_t)lua_get_integer(lua, 1);
         cls = (uint64_t)lua_get_integer(lua, 1);
+        int64_t declared = lua_get_integer(lua, 1);
         if (!lua_is_string(lua, 1)) failure = "error: points must be a string";
         else {
             string_view points = {0, 0};
             lua_get_string(lua, &points, 1);
-            if (!points.data || points.size == 0 || points.size % 16 || points.size / 16 > PATROL_CORE_MAX)
+            // points.size stops at the first zero byte, so it can only be shorter than the real string.
+            if (!points.data || declared < 1 || declared > PATROL_CORE_MAX || points.size > (size_t)declared * 16)
                 failure = "error: bad points";
             else if (!owner || !cls) failure = "error: no snow cache";
             else {
-                count = (unsigned)(points.size / 16);
-                ps_memcpy(g_xy, points.data, points.size);    // copied before anything is pushed onto the stack
+                count = (unsigned)declared;
+                ps_memcpy(g_xy, points.data, (size_t)count * 16);    // copied before anything is pushed onto the stack
             }
         }
     }

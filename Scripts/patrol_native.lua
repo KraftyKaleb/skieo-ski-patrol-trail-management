@@ -374,7 +374,7 @@ local function core_rows(cache_object, cls, points)
     local parts = {}
     for i, p in ipairs(points) do parts[i] = string.pack('<dd', p.x, p.y) end
     local started = os.clock()
-    local bytes, status = PatrolCoreSnow(cache_object:GetAddress(), cls:GetAddress(), table.concat(parts))
+    local bytes, status = PatrolCoreSnow(cache_object:GetAddress(), cls:GetAddress(), #points, table.concat(parts))
     local ms = (os.clock() - started) * 1000
     local timing = Native.snow_timing
     timing.dll_total, timing.dll_max = timing.dll_total + ms, math.max(timing.dll_max, ms)
