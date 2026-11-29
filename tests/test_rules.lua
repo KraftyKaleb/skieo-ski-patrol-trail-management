@@ -168,3 +168,23 @@ do
     local a = Rules.decide(run, ctx({now = 0, temperature = -40, allowed = {cold = true}}), m)
     assert(a == 'close', 'cold switched on closes')
 end
+
+-- Snow stations: a line plus a point to either side, judged by the thinnest.
+do
+    local line = Rules.polyline({{p(0, 0), p(1000, 0), p(2000, 0)}}, 500)
+    local flat = Rules.sample_points(line, 25, 32, 300)
+    assert(#flat % 3 == 0 and flat[1].station == 1 and flat[1].side == 0, 'three points per station')
+    assert(flat[2].side == -1 and flat[3].side == 1, 'left then right')
+    assert(math.abs(flat[2].y - flat[1].y) == 300 and flat[2].x == flat[1].x, 'sides are 3 m across the line')
+    assert(flat[#flat].station == #flat // 3, 'station numbers run along the run')
+    assert(#Rules.sample_points(line, 25, 32, 0) == #flat // 3, 'no edge offset: the line only')
+    assert(#Rules.sample_points(Rules.polyline({{p(0, 0), p(4500, 0), p(9000, 0)}}, 500), 25, 10, 300) == 30, 'station cap, not point cap')
+    local rows = {}
+    for i, pt in ipairs(flat) do rows[i] = {total = 50} end
+    for i, pt in ipairs(flat) do if pt.station == 2 and pt.side == 1 then rows[i] = {total = 10} elseif pt.station == 3 and pt.side == 0 then rows[i] = false end end
+    local st = Rules.stations(flat, rows)
+    assert(#st == #flat // 3, 'one reading per station')
+    assert(st[2].total == 10 and st[2].right == 10, 'a thin edge makes the station thin')
+    assert(st[3].total == 50, 'a missing point is skipped')
+    assert(Rules.cover(st, 10) <= 50, 'cover works on stations')
+end

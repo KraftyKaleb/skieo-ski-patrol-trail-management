@@ -33,6 +33,8 @@ local function world()
     return nil
 end
 
+function Native.world_object() return world() end
+
 function Native.world_key()
     local w = world()
     if not w then return nil end
@@ -104,20 +106,52 @@ local function curve(v)
     return {point(v.StartPoint), point(v.ControlPoint), point(v.Endpoint)}
 end
 
--- Plain Lua copies of every registered trail.
-function Native.trails()
+-- The patrol's copy of each trail, kept between checks. Reading a trail out of the game is slow, so a check only
+-- reads a slice of them in full (name, geometry, open/closed switch); the rest come from this copy until their turn.
+local known = {}
+local scans = 0
+local last_total = 0      -- how many trails the last scan saw
+function Native.forget_trails() known = {}; scans = 0; last_total = 0 end
+
+-- Plain Lua copies of every registered trail, as the same tables every time (the patrol marks them).
+-- `limit`: how many trails to read in full this check (nil: all). Returns the list, and `partial` = true when
+-- some of them are older copies. Trails not read yet since the resort loaded are left out until their turn.
+-- `fresh` marks the ones read in this check.
+function Native.trails(limit)
     local map = subsystem('TrailMapSubsystem')
     if not map then return nil end
-    local list = {}
+    scans = scans + 1
+    -- The first check after a resort loads reads every run once (about 1-4 ms for the whole list once the reader
+    -- is warm), so the patrol knows all of them at once instead of two a second.
+    if limit and next(known) == nil then limit = nil end
+    local total = 0
+    local function count() map.RegisteredTrails:ForEach(function() total = total + 1 end) end
+    local slots = 1
+    if limit then
+        local expected = last_total
+        if expected == 0 then pcall(count); expected = total; total = 0 end
+        slots = math.max(1, math.ceil(expected / limit))
+    end
+    local present = {}
+    local full_reads = 0
+    local cap = limit and math.max(limit * 2, 6) or nil     -- never read a pile of trails in one check
     local ok, failure = pcall(function()
         map.RegisteredTrails:ForEach(function(key, value)
-            local info = unwrap(value)
+            total = total + 1
             local id = tonumber(unwrap(key))
-            if not id or not info then return end
-            local trail = {id = id, curves = {}}
-            pcall(function() trail.name = info.DisplayName:ToString() end)
-            pcall(function() trail.disabled = info.bManuallyDisabled and true or false end)
-            pcall(function() trail.curves[1] = curve(info.Curve) end)
+            if not id then return end
+            present[id] = true
+            local trail = known[id]
+            if trail then trail.fresh = false end
+            if slots > 1 and (id + scans) % slots ~= 0 then return end
+            if cap and full_reads >= cap then return end
+            full_reads = full_reads + 1
+            local info = unwrap(value)
+            if not info then return end
+            local copy = {id = id, curves = {}}
+            pcall(function() copy.name = info.DisplayName:ToString() end)
+            pcall(function() copy.disabled = info.bManuallyDisabled and true or false end)
+            pcall(function() copy.curves[1] = curve(info.Curve) end)
             -- Only the first curve is read. Never touch info.AdditionalCurves:
             -- on game build CL8198 with UE4SS 4.0, that array's element
             -- property comes back null when the trail info is read out of
@@ -127,13 +161,43 @@ function Native.trails()
             -- multi-segment run loads. Steepness is therefore measured on the
             -- first segment of each run.
             -- Optional: the native difficulty enum, if the struct exposes it.
-            pcall(function() trail.difficulty = tonumber(unwrap(info.Difficulty)) end)
-            if trail.disabled ~= nil and #trail.curves > 0 then list[#list + 1] = trail end
+            pcall(function() copy.difficulty = tonumber(unwrap(info.Difficulty)) end)
+            if copy.disabled == nil or #copy.curves == 0 then return end
+            if trail then
+                -- A closure the patrol made itself since the last read stays until the game says otherwise.
+                trail.name, trail.disabled, trail.curves, trail.difficulty = copy.name, copy.disabled, copy.curves, copy.difficulty
+            else
+                trail = copy
+                known[id] = trail
+            end
+            trail.fresh = true
         end)
     end)
     if not ok then return nil, failure end
+    last_total = total
+    local list = {}
+    for id, trail in pairs(known) do
+        if present[id] then list[#list + 1] = trail else known[id] = nil end
+    end
     table.sort(list, function(a, b) return a.id < b.id end)
-    return list
+    return list, slots > 1
+end
+
+-- The game's open/closed switch of one trail, read right now (nil if it can't be read). Only that one field of
+-- the trail is touched.
+function Native.disabled_now(id)
+    local map = subsystem('TrailMapSubsystem')
+    if not map then return nil end
+    local result
+    pcall(function()
+        map.RegisteredTrails:ForEach(function(key, value)
+            if result == nil and tonumber(unwrap(key)) == id then
+                local info = unwrap(value)
+                pcall(function() result = info.bManuallyDisabled and true or false end)
+            end
+        end)
+    end)
+    return result
 end
 
 function Native.set_disabled(id, disabled)
@@ -239,8 +303,10 @@ end
 
 -- Samples up to 64 positions. Returns one entry per point:
 -- {total, packed, fresh} in cm, or false where the cache has no data.
+Native.snow_timing = {count = 0, total = 0, max = 0, dll_total = 0, dll_max = 0}
 function Native.sample_snow(points)
     if #points == 0 or not Native.snow_available() then return nil end
+    local started = os.clock()
     local cache_object = subsystem('SnowStateCache')
     local cls = StaticFindObject('/Script/SkiResortSimulator.SnowStateCache')
     if not cache_object or not valid(cls) then return nil end
@@ -253,16 +319,28 @@ function Native.sample_snow(points)
         local f = assert(io.open(files.job, 'wb'))
         f:write(table.concat(parts))
         f:close()
-        os.remove(files.out)
-        sampler.fn()
-        local status = read_status()
+        local dll_started = os.clock()
+        sampler.fn()              -- (the reader deletes the old answer itself)
+        local dll_ms = (os.clock() - dll_started) * 1000
+        local timing = Native.snow_timing
+        timing.dll_total, timing.dll_max = timing.dll_total + dll_ms, math.max(timing.dll_max, dll_ms)
+        -- The status line only matters the first time and when no answer comes back.
+        local status = not sampler.checked and read_status() or nil
+        sampler.checked = true
         if status and status:find('^unsupported') then
             sampler.state, sampler.reason = 'unsupported', "the snow reader doesn't recognise this game build"
             sampler.detail = status
             return nil
         end
         f = io.open(files.out, 'rb')
-        if not f then return nil end
+        if not f then
+            status = read_status()
+            if status and status:find('^unsupported') then
+                sampler.state, sampler.reason = 'unsupported', "the snow reader doesn't recognise this game build"
+                sampler.detail = status
+            end
+            return nil
+        end
         local bytes = f:read('a')
         f:close()
         if #bytes ~= #batch * 16 then return nil end
@@ -273,6 +351,9 @@ function Native.sample_snow(points)
         end
         return result
     end)
+    local timing = Native.snow_timing
+    local ms = (os.clock() - started) * 1000
+    timing.count, timing.total, timing.max = timing.count + 1, timing.total + ms, math.max(timing.max, ms)
     if ok then return rows end
     return nil
 end

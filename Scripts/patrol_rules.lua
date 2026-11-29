@@ -6,10 +6,23 @@ local Rules = {}
 Rules.DEFAULTS = {
     enabled = true,
     -- How often the patrol looks at the mountain (real milliseconds).
-    tick_ms = 2000,
+    tick_ms = 1000,
     -- Snow depth along each run is resampled at most this often (real seconds).
-    cover_refresh_seconds = 30,
+    cover_refresh_seconds = 60,
+    -- Runs examined per check. Resorts with more runs are looked at in turns, so a check never takes long
+    -- enough to be felt as a stutter.
+    runs_per_tick = 2,
+    -- The heavy work is spread over this many checks: reading runs in one, snow in the next, then a rest.
+    spread = 3,
+    -- Snow points read per check (about 0.15 ms each; a run has up to 64).
+    snow_points_per_tick = 32,
     snow_sample_spacing_m = 25,
+    -- Snow is read at up to this many stations along a run, each at the line and `snow_edge_offset_m` to either
+    -- side (0 = the line only). A station counts as its thinnest point.
+    snow_stations = 64,
+    -- F10 shows a dot on the run at every station (a widget on the screen, nothing is spawned in the world).
+    snow_overlay = true,
+    snow_edge_offset_m = 3,
     -- Steepness is the steepest average pitch over any section this long.
     pitch_window_m = 20,
 
@@ -90,7 +103,12 @@ function Rules.config(user, warn)
         end
     end
     cfg.tick_ms = math.max(250, math.min(60000, cfg.tick_ms))
+    cfg.runs_per_tick = math.max(1, math.floor(cfg.runs_per_tick))
+    cfg.snow_points_per_tick = math.max(1, math.floor(cfg.snow_points_per_tick))
+    cfg.spread = math.max(1, math.floor(cfg.spread))
     cfg.snow_sample_spacing_m = math.max(5, cfg.snow_sample_spacing_m)
+    cfg.snow_stations = math.max(4, math.min(128, math.floor(cfg.snow_stations)))
+    cfg.snow_edge_offset_m = math.max(0, math.min(15, cfg.snow_edge_offset_m))
     cfg.pitch_window_m = math.max(5, cfg.pitch_window_m)
     if cfg.units ~= 'auto' and cfg.units ~= 'metric' and cfg.units ~= 'imperial' then
         warn("setting units should be 'auto', 'metric' or 'imperial'")
@@ -170,37 +188,83 @@ function Rules.profile(points, window_m)
     return {length_m = length / 100, drop_m = drop / 100, pitch_deg = pitch}
 end
 
--- Evenly spaced positions for snow samples (at most `limit`).
-function Rules.sample_points(points, spacing_m, limit)
+-- Evenly spaced stations along the run for snow samples (at most `limit` stations). With `edge_cm` > 0 each
+-- station is three points: the line itself and one a little to either side, because a run is as wide as
+-- the skiers use it and the snow at its edges is often thinner than on the line. The result is the flat list
+-- of points, each {x, y, z, station, side (0 line, -1 left, 1 right)}.
+function Rules.sample_points(points, spacing_m, limit, edge_cm)
     limit = limit or 64
     local spacing = spacing_m * 100
     local out, carried = {}, 0
     if #points == 0 then return out end
-    out[1] = {x = points[1].x, y = points[1].y}
+    local function station(a, b, t)
+        local dx, dy = b.x - a.x, b.y - a.y
+        local d = math.sqrt(dx * dx + dy * dy)
+        local at = {x = a.x + dx * t, y = a.y + dy * t, z = (a.z or 0) + ((b.z or 0) - (a.z or 0)) * t}
+        if d > 0 then at.nx, at.ny = -dy / d, dx / d else at.nx, at.ny = 0, 0 end
+        return at
+    end
+    local first = points[2] or points[1]
+    out[1] = station(points[1], first, 0)
     for i = 2, #points do
         local a, b = points[i - 1], points[i]
         local d = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
         local s = spacing - carried
         while s <= d do
-            local t = s / d
-            out[#out + 1] = {x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t}
+            out[#out + 1] = station(a, b, s / d)
             s = s + spacing
         end
         carried = d - (s - spacing)
     end
-    local last = points[#points]
-    if out[#out].x ~= last.x or out[#out].y ~= last.y then out[#out + 1] = {x = last.x, y = last.y} end
-    if #out <= limit then return out end
-    local thinned = {}
-    for i = 1, limit do thinned[i] = out[1 + math.floor((i - 1) * (#out - 1) / (limit - 1) + 0.5)] end
-    return thinned
+    local last, before = points[#points], points[#points - 1] or points[#points]
+    if out[#out].x ~= last.x or out[#out].y ~= last.y then out[#out + 1] = station(before, last, 1) end
+    if #out > limit then
+        local thinned = {}
+        for i = 1, limit do thinned[i] = out[1 + math.floor((i - 1) * (#out - 1) / (limit - 1) + 0.5)] end
+        out = thinned
+    end
+    local flat = {}
+    for i, at in ipairs(out) do
+        flat[#flat + 1] = {x = at.x, y = at.y, z = at.z, station = i, side = 0}
+        if edge_cm and edge_cm > 0 and (at.nx ~= 0 or at.ny ~= 0) then
+            flat[#flat + 1] = {x = at.x + at.nx * edge_cm, y = at.y + at.ny * edge_cm, z = at.z, station = i, side = -1}
+            flat[#flat + 1] = {x = at.x - at.nx * edge_cm, y = at.y - at.ny * edge_cm, z = at.z, station = i, side = 1}
+        end
+    end
+    return flat
+end
+
+-- One reading per station from the readings of every point (same order as `points`): the thinnest of its points
+-- ({total = cm}), or false when none of them has data.
+function Rules.stations(points, rows)
+    local out, order = {}, {}
+    for i, p in ipairs(points) do
+        local st = out[p.station]
+        if not st then
+            st = {x = p.x, y = p.y, z = p.z, depth = nil, line = nil, left = nil, right = nil}
+            out[p.station] = st
+            order[#order + 1] = p.station
+        end
+        local row = rows[i]
+        if row and finite(row.total) then
+            if p.side == 0 then st.line = row.total elseif p.side < 0 then st.left = row.total else st.right = row.total end
+            if st.depth == nil or row.total < st.depth then st.depth = row.total end
+        end
+    end
+    local list = {}
+    for _, k in ipairs(order) do
+        local st = out[k]
+        list[#list + 1] = st.depth and {station = k, total = st.depth, line = st.line, left = st.left, right = st.right, x = st.x, y = st.y, z = st.z}
+            or {station = k, total = false, x = st.x, y = st.y, z = st.z}
+    end
+    return list
 end
 
 -- Snow cover of a run from samples ({total=cm} or false). Returns the given
 -- percentile depth, or nil when too few samples are ready to judge.
 function Rules.cover(samples, percentile)
     local depths = {}
-    for _, s in ipairs(samples) do if s and finite(s.total) then depths[#depths + 1] = s.total end end
+    for _, s in ipairs(samples) do if s and s.total and finite(s.total) then depths[#depths + 1] = s.total end end
     if #samples == 0 or #depths < math.max(1, math.ceil(#samples * 0.6)) then return nil end
     table.sort(depths)
     local index = math.max(1, math.min(#depths, math.ceil(#depths * (percentile or 10) / 100)))

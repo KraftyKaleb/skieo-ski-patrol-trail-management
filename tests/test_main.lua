@@ -49,10 +49,14 @@ end
 -- Fake UMG, enough for the trail panel section.
 FText = function(s) return {ToString = function() return s end, text = s} end
 FName = function(s) return s end
+local address_seq = 0x5000
+local function next_address() address_seq = address_seq + 0x10; return address_seq end
 local function widget(kind, t)
     t = t or {}
     t.kind, t.children, t.visibility = kind, t.children or {}, 0
     t.IsValid = function() return true end
+    t.GetAddress = function(self) self.address = self.address or (next_address()); return self.address end
+    t.GetWorld = function() return world end
     t.GetClass = function() return {GetFName = function() return {ToString = function() return kind end} end} end
     t.GetParent = function(self) return self.parent end
     t.Font = {Size = 10}
@@ -148,11 +152,15 @@ local trail_map = object('TrailMapSubsystem', {
 })
 local subsystems = {TimeSubsystem = time, WeatherSubsystem = weather, GroomingSubsystem = grooming,
     SnowStateCache = snow_cache, TrailMapSubsystem = trail_map}
-FindAllOf = function(name) return subsystems[name] and {subsystems[name]} or nil end
+FindAllOf = function(name)
+    local v = subsystems[name]
+    if v and v.list then return v.list end
+    return v and {v} or nil
+end
 
 -- The mod's own snow reader (Native/PatrolSnow.dll): reads the SKSN v2 job, writes results and a status line.
 local function snow_depth(x, y) return y >= 40000 and 15 or 120 end
-local jobs = 0
+local jobs, max_points = 0, 0
 package.loadlib = function(path, symbol)
     assert(path == MODS_DIR .. 'ski-patrol-trail-management/Native/PatrolSnow.dll', 'snow DLL path: ' .. path)
     assert(symbol == 'patrol_snow')
@@ -162,6 +170,7 @@ package.loadlib = function(path, symbol)
         local bytes = f:read('a'); f:close()
         local magic, version, owner, cls, count, reserved, offset = string.unpack('<c4I4I8I8I4I4', bytes)
         assert(magic == 'SKSN' and version == 2 and owner == snow_cache:GetAddress() and cls == 0x9000)
+        max_points = math.max(max_points, count)
         assert(count >= 1 and count <= 64 and reserved == 0 and #bytes == 32 + count * 16, 'job size')
         local out = {}
         for _ = 1, count do
@@ -175,11 +184,12 @@ package.loadlib = function(path, symbol)
     end
 end
 
+local fake_dll = package.loadlib
 -- UE4SS scheduling and input.
 local queue = {}
 ExecuteWithDelay = function(ms, fn) queue[#queue + 1] = {ms = ms, fn = fn} end
 ExecuteInGameThread = function(fn) fn() end
-Key = {F9 = 'F9'}
+Key = {F9 = 'F9', F10 = 'F10'}
 ModifierKey = {CONTROL = 'CONTROL'}
 local keys = {}
 RegisterKeyBind = function(key, a, b)
@@ -196,7 +206,7 @@ RegisterConsoleCommandHandler = function(name, fn) commands[name] = fn end
 local function pump(n, hours)
     for _ = 1, n or 1 do
         local item = table.remove(queue, 1)
-        assert(item and item.ms == 2000, 'patrol loop scheduled every 2 s')
+        assert(item and item.ms == 1000, 'patrol loop scheduled every second')
         game.hours = game.hours + (hours or 0)
         item.fn()
         assert(#queue == 1, 'exactly one pending tick')
@@ -207,7 +217,10 @@ local function start()
     queue, frame_loops = {}, {}
     for _, name in ipairs({'patrol_rules', 'patrol_native', 'patrol_store', 'patrol_panel'}) do package.loaded[name] = nil end
     local chunk = assert(loadfile(SCRIPTS .. 'main.lua'))
-    return chunk()
+    local patrol = chunk()
+    -- The real defaults spread the work out (1 s checks, one snow reading each); these tests count checks.
+    patrol.cfg.snow_points_per_tick, patrol.cfg.cover_refresh_seconds, patrol.cfg.runs_per_tick, patrol.cfg.spread = 1000, 15, 8, 1
+    return patrol
 end
 
 ------------------------------------------------------------------------
@@ -237,7 +250,7 @@ do
     f:close()
 end
 local Patrol = start()
-assert(logged('%[Ski Patrol%] 0%.1%.0 loaded'), 'startup message')
+assert(logged('%[Ski Patrol%] 0%.3%.17 loaded'), 'startup message')
 assert(keys.F9 and keys['F9+CONTROL'] and commands.skipatrol, 'hotkeys and console command')
 assert(shared['SkiEOMods.enabled.ski-patrol-trail-management'] == true, 'live flag published under the folder name')
 
@@ -317,9 +330,12 @@ edit_tab:AddChildToVerticalBox(widget('HorizontalBox'))
 local name_label = widget('TextBlock', {text = 'Summit Couloir'})
 local panel = widget('TrailEditWidget', {WidgetTree = widget('WidgetTree'), EditTabContent = edit_tab,
     OpenClosedToggleLabel = switch_label, TrailNameLabel = name_label})
-assert(new_object['/Script/SkiResortSimulator.TrailEditWidget'], 'waits for the trail panel')
-new_object['/Script/SkiResortSimulator.TrailEditWidget'](panel)
+assert(not new_object['/Script/SkiResortSimulator.TrailEditWidget'], 'no new-object callback (it can fire on a loading thread)')
 frames(30)
+assert(#edit_tab.children == 2, 'no panel found yet: nothing built')
+subsystems.TrailEditWidget = panel
+frames(30)
+frames(10)
 local section = edit_tab.children[2]
 assert(section and section.kind == 'VerticalBox' and section.children[1].text == 'Ski patrol', 'section under the switch')
 local note, box = section.children[2], section.children[3]
@@ -332,7 +348,7 @@ assert(box.visibility == 0, 'switches shown for a single known run')
 local labels = {'Avalanche danger', 'Blizzard', 'Thin snow', 'Grooming', 'Extreme cold'}
 for i, label in ipairs(labels) do assert(toggle(i).content.text == label .. ': on', 'switch ' .. i .. ': ' .. tostring(toggle(i).content.text)) end
 -- No extra open/closed button: the section holds only the title, the note and the switches.
-assert(#section.children == 3, 'no second open/closed button')
+assert(#section.children == 3, 'no second open/closed button: title, note, switches')
 
 -- Reopen with the game's own switch: the patrol leaves the run alone.
 trails[2].bManuallyDisabled = false
@@ -390,7 +406,7 @@ assert(Patrol.game_closure('Closed by you') == nil and Patrol.game_closure('Open
 assert(Patrol.game_closure('[Closed: No Snow] ') and Patrol.game_closure('Closed: something new'):find('something new'))
 -- A run never configured shows every switch off; clicking turns one on.
 name_label.text = 'Fresh Run'
-frames(1)
+frames(12)
 assert(toggle(3).content.text == 'Thin snow: off' and note.text:find('not set to close'), 'default off: ' .. note.text)
 click_toggle(3)
 assert(toggle(3).content.text == 'Thin snow: on')
@@ -433,14 +449,18 @@ assert(closed(4), 'but not yours')
 logs = {}
 keys.F9()
 pump(1, 0.1)
-assert(logged('Report %(version 0%.1%.0%) %(patrol paused%)'), 'report header')
+assert(logged('Report %(version 0%.3%.17%) %(patrol paused%)'), 'report header')
 assert(logged('"Closed By Me": .* closed by you'), 'report lists player closure')
 assert(logged('Snow cover readings: available'), 'report shows sampler')
+logs = {}
+keys.F10(); pump(2, 0.1)
+assert(logged('Snow map: %d+ runs'), 'F10 writes the snow map')
+assert(logged('stations top to bottom') or logged('not read yet'), 'snow map lists runs')
 local out = {}
 commands.skipatrol('skipatrol on', {'on'}, {Log = function(_, s) out[#out + 1] = s end})
 pump(1, 0.1)
 assert(out[1]:find('report follows') and logged('patrol resumed'))
-assert(closed(1) and logged('"Bunny Hill" closed: snowcat grooming'), 'resumed patrol acts again')
+assert(closed(1) and logged('"Bunny Hill" closed: .*snowcat grooming'), 'resumed patrol acts again')
 assert(commands.skipatrol('skipatrol x', {'x'}, nil) == true)
 
 -- The Mods menu: a managed key press and the live switch.
@@ -487,6 +507,102 @@ assert(Patrol.fmt.imperial == false, 'automatic without en-US culture is metric'
 subsystems.SkiResortGameUserSettings = nil
 assert(Patrol.cfg.units == 'auto')
 
+-- Big resorts are examined in turns: only `runs_per_tick` runs are read in full per check.
+do
+    package.loadlib = function() return nil end
+    local reads = {}
+    for id, info in pairs(trails) do
+        local curve = info.Curve
+        info.Curve = nil
+        setmetatable(info, {__index = function(_, k) if k == 'Curve' then reads[id] = (reads[id] or 0) + 1; return curve end end})
+    end
+    local function total() local n = 0; for _, c in pairs(reads) do n = n + c end; return n end
+    logs = {}
+    Patrol = start()
+    pump(1, 0.1)
+    assert(total() == 5, 'first check reads every run: ' .. total())
+    Patrol.cfg.runs_per_tick = 2
+    local before_all = total()
+    for round = 1, 3 do
+        local before = total()
+        pump(1, 0.1)
+        assert(total() - before <= 2, 'at most two runs read per check: ' .. (total() - before))
+    end
+    assert(total() - before_all == 5, 'every run is read once per rotation: ' .. (total() - before_all))
+    -- The heavy work is spread over several checks: runs are read in the first of every three.
+    Patrol.cfg.spread, Patrol.cfg.runs_per_tick = 3, 8
+    Patrol.tick = 0
+    local mark = total()
+    pump(1, 0.1)
+    assert(total() - mark >= 1, 'runs are read in the first check of a spread')
+    mark = total()
+    pump(2, 0.1)
+    assert(total() == mark, 'no runs read in the other two checks')
+    Patrol.cfg.spread, Patrol.cfg.runs_per_tick = 1, 2
+    -- A closure made by hand is noticed within one rotation.
+    trails[3].bManuallyDisabled = true
+    for _ = 1, 3 do pump(1, 0.1) end     -- within one rotation (3 checks here)
+    assert(Patrol.panel_status('Ridge').text:find('^Closed by you'), 'hand closure seen within a rotation: ' .. Patrol.panel_status('Ridge').text)
+    trails[3].bManuallyDisabled = false
+end
+
+-- The panel after going back to the main menu and loading another save.
+do
+    local panel2 = widget('TrailEditWidget', {WidgetTree = widget('WidgetTree'), EditTabContent = widget('VerticalBox'),
+        OpenClosedToggleLabel = widget('TextBlock', {text = 'Open'}), TrailNameLabel = widget('TextBlock', {text = 'Ridge'})})
+    subsystems.TrailEditWidget = panel2
+    local old_world = world.GetAddress
+    world.GetAddress = function() return nil end        -- main menu: no resort
+    for _ = 1, 3 do pump(1, 0.1) end
+    frames(30)
+    assert(#panel2.EditTabContent.children == 0, 'nothing touches the new panel while there is no resort')
+    world.GetAddress = function() return 0x3000 end     -- another save loads
+    pump(2, 0.1)
+    frames(45)
+    assert(panel2.EditTabContent.children[1] and panel2.EditTabContent.children[1].children[1].text == 'Ski patrol', 'section added after loading another save')
+    local count = #panel2.EditTabContent.children
+    world.GetAddress = function() return nil end
+    pump(1, 0.1); frames(5)
+    world.GetAddress = function() return 0x3001 end
+    pump(2, 0.1); frames(45)
+    assert(#panel2.EditTabContent.children == count, 'the same panel is not given a second section')
+    -- An old panel lingers in memory (hidden, from another resort) while a new one is on screen.
+    local stale = panel2
+    stale.GetWorld = function() return {IsValid = function() return true end, GetAddress = function() return 0x1111 end} end
+    stale.visibility = 1
+    local fresh = widget('TrailEditWidget', {WidgetTree = widget('WidgetTree'), EditTabContent = widget('VerticalBox'),
+        OpenClosedToggleLabel = widget('TextBlock', {text = 'Open'}), TrailNameLabel = widget('TextBlock', {text = 'Ridge'})})
+    subsystems.TrailEditWidget = {list = {stale, fresh}}
+    world.GetAddress = function() return nil end
+    pump(1, 0.1); frames(3)
+    world.GetAddress = function() return 0x3002 end
+    pump(2, 0.1); frames(45)
+    assert(fresh.EditTabContent.children[1] and fresh.EditTabContent.children[1].children[1].text == 'Ski patrol',
+        'the panel on screen gets the section, not the lingering one')
+    world.GetAddress = old_world
+    subsystems.TrailEditWidget = nil
+    pump(1, 0.1)
+end
+
+-- Snow is read a few points per check, one run after another.
+do
+    package.loadlib = fake_dll
+    snow_depth = function() return 120 end
+    logs = {}
+    Patrol = start()
+    Patrol.cfg.snow_points_per_tick = 6
+    pump(1, 0.1)
+    Patrol.snow_all_until = math.huge       -- as after F10: every run is read
+    max_points = 0
+    local before = jobs
+    for _ = 1, 4 do pump(1, 0.1) end
+    assert(max_points <= 6 and jobs - before >= 4, 'snow read in small pieces: ' .. max_points)
+    for _ = 1, 40 do pump(1, 0.1) end
+    local with_cover = 0
+    for _, run in pairs(Patrol.runs) do if run.cover then with_cover = with_cover + 1 end end
+    assert(with_cover == 5, 'every run gets a cover reading in the end: ' .. with_cover)
+end
+
 -- A game build the reader doesn't recognise: it says so, and the patrol stops asking.
 local asked = 0
 package.loadlib = function()
@@ -510,6 +626,28 @@ Patrol = start()
 pump(1, 0.1)
 keys.F9(); pump(1, 0.1)
 assert(logged('Snow cover readings: unavailable'), 'graceful without sampler')
+
+-- Snow is only read for runs that need it: a run with the Thin snow switch off is not read.
+do
+    package.loadlib = fake_dll
+    snow_depth = function() return 120 end
+    Patrol = start()
+    Patrol.cfg.snow_points_per_tick = 1000
+    pump(1, 0.1)
+    Patrol.snow_all_until, Patrol.settings = nil, {}
+    for _, run in pairs(Patrol.runs) do run.cover, run.next_cover, run.samples_done = nil, 0, nil end
+    Patrol.sampling = nil
+    for _ = 1, 60 do pump(1, 0.1) end
+    local read = 0
+    for _, run in pairs(Patrol.runs) do if run.cover then read = read + 1 end end
+    assert(read == 0, 'no run has the switch on: nothing is read, got ' .. read)
+    local key = next(Patrol.runs)
+    Patrol.settings[key] = {thin_cover = true}
+    for _ = 1, 60 do pump(1, 0.1) end
+    local n = 0
+    for k, run in pairs(Patrol.runs) do if run.cover then n = n + 1; assert(k == key, 'only the switched-on run is read') end end
+    assert(n == 1, 'the switched-on run is read: ' .. n)
+end
 
 -- Main menu: no world, nothing happens and nothing fails.
 world.GetAddress = function() return nil end
