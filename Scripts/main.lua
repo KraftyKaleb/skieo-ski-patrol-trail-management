@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.4.4'
+local VERSION = '0.5.0'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -217,6 +217,10 @@ function Patrol.report()
             add(string.format('  Snow readings: %d, average %.2f ms, slowest %.2f ms (the reader itself: average %.2f ms, slowest %.2f ms)',
                 snow.count, snow.total / snow.count, snow.max, snow.dll_total / snow.count, snow.dll_max))
         end
+        if snow and (snow.corridor or 0) > 0 then
+            add(string.format('  Corridor checks: %d, average %.3f ms', snow.corridor, snow.corridor_ms / snow.corridor))
+        end
+        if Native.snow_reader() then add('  Snow reader: ' .. (Native.snow_reader() == 'core' and 'PatrolCore (C++ mod, in the game)' or 'PatrolSnow.dll (through files)')) end
         local names = {[0] = 'sun', 'clouds', 'precipitation', 'blizzard'}
         local fmt = Patrol.fmt or Rules.METRIC
         add(string.format('  Weather: %s, %s at the top. New snow (model): %s. Avalanche danger: %d (%s).',
@@ -328,9 +332,11 @@ local function advance_sampling(refresh)
         if not run.order then plan_reading(run) end
         local total = #run.order
         local limit = (s.full or s.pos > run.coarse_n) and total or run.coarse_n
-        -- Batches of up to 512 points: a call to the reader costs about the same whatever its size, so batches are
-        -- never made smaller to fit the time left (that only adds calls); the loop stops once the time is used.
-        local n = math.min(budget, limit - s.pos + 1, Native.snow_batch(), 512)
+        -- Through files (PatrolSnow.dll) batches are up to 512 points: a call costs about the same whatever its size,
+        -- so batches are never made smaller to fit the time left (that only adds calls); the loop stops once the
+        -- time is used. The C++ reader (PatrolCore) has no per-call cost to speak of and takes the whole run at once.
+        local most = Native.snow_reader() == 'core' and Native.snow_batch() or math.min(Native.snow_batch(), 512)
+        local n = math.min(budget, limit - s.pos + 1, most)
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
         -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).

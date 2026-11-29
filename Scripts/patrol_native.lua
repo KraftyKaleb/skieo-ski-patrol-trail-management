@@ -113,7 +113,13 @@ end
 function Native.in_corridor(id, x, y, z)
     local map = subsystem('TrailMapSubsystem')
     if not map then return nil end
+    local started = os.clock()
     local ok, inside = pcall(function() return map:IsPositionInCorridor({X = x, Y = y, Z = z or 0}, id) end)
+    local timing = Native.snow_timing
+    if timing then
+        timing.corridor = (timing.corridor or 0) + 1
+        timing.corridor_ms = (timing.corridor_ms or 0) + (os.clock() - started) * 1000
+    end
     if not ok or inside == nil then return nil end
     return inside and true or false
 end
@@ -290,14 +296,38 @@ local function locate()
 end
 Native._locate = locate
 
+-- The C++ mod (dlls/main.dll, Native/PatrolCore) adds PatrolCoreSnow before this script runs, when UE4SS loaded
+-- it. It reads in the game's memory directly, so a call has no file work and can carry a whole run.
+local core = {most = 16384}
+local function core_ready()
+    if core.state == nil then
+        core.state = 'missing'
+        if type(PatrolCoreSnow) == 'function' and type(PatrolCoreInfo) == 'function' then
+            local ok, version, status = pcall(PatrolCoreInfo)
+            if ok and type(status) == 'string' then
+                core.version, core.status = version, status
+                core.state = status:find('^unsupported') and 'unsupported' or 'ready'
+            end
+        end
+    end
+    return core.state == 'ready'
+end
+Native._core = core
+
 local function load_sampler()
     if sampler.state ~= 'unknown' then return end
+    if core_ready() then sampler.state, sampler.reason, sampler.reader = 'ready', nil, 'core'; return end
+    if core.state == 'unsupported' then
+        sampler.state, sampler.reason = 'unsupported', "the snow reader doesn't recognise this game build"
+        sampler.detail = core.status
+        return
+    end
     sampler.state, sampler.reason = 'missing', 'the snow reader (Native/PatrolSnow.dll) could not be loaded'
     local where = locate()
     if not (where and type(package.loadlib) == 'function') then return end
     local ok, fn = pcall(package.loadlib, where.dll, 'patrol_snow')
     if ok and fn then
-        sampler.fn, sampler.files, sampler.state, sampler.reason = fn, where, 'ready', nil
+        sampler.fn, sampler.files, sampler.state, sampler.reason, sampler.reader = fn, where, 'ready', nil, 'dll'
     end
 end
 
@@ -322,14 +352,46 @@ function Native.snow_problem()
     return sampler.reason
 end
 
--- Samples up to 64 positions. Returns one entry per point:
+-- Samples up to Native.snow_batch() positions. Returns one entry per point:
 -- {total, packed, fresh} in cm, or false where the cache has no data.
 Native.snow_timing = {count = 0, total = 0, max = 0, dll_total = 0, dll_max = 0}
 -- Points per call. Each call costs a few file operations however many points it carries, so the reader takes up
 -- to 1024 at once (job version 3). A reader from before 0.4.1 only knows version 2 (64 points): when it turns a
 -- job down, the patrol goes back to that.
 local job = {version = 3, most = 1024}
-function Native.snow_batch() return job.most end
+function Native.snow_batch()
+    load_sampler()
+    return sampler.reader == 'core' and core.most or job.most
+end
+
+-- Which reader is used: 'core' (the C++ mod), 'dll' (Native/PatrolSnow.dll through files) or nil.
+function Native.snow_reader()
+    load_sampler()
+    return sampler.state == 'ready' and sampler.reader or nil
+end
+
+local function core_rows(cache_object, cls, points)
+    local parts = {}
+    for i, p in ipairs(points) do parts[i] = string.pack('<dd', p.x, p.y) end
+    local started = os.clock()
+    local bytes, status = PatrolCoreSnow(cache_object:GetAddress(), cls:GetAddress(), table.concat(parts))
+    local ms = (os.clock() - started) * 1000
+    local timing = Native.snow_timing
+    timing.dll_total, timing.dll_max = timing.dll_total + ms, math.max(timing.dll_max, ms)
+    sampler.detail = status
+    if type(bytes) ~= 'string' or #bytes ~= #points * 16 then
+        if type(status) == 'string' and status:find('^unsupported') then
+            sampler.state, sampler.reason = 'unsupported', "the snow reader doesn't recognise this game build"
+        end
+        return nil
+    end
+    local result = {}
+    for i = 1, #points do
+        local ready, packed, fresh = string.unpack('<fff', bytes, 1 + (i - 1) * 16)
+        result[i] = ready == 1 and {total = packed + fresh, packed = packed, fresh = fresh} or false
+    end
+    return result
+end
 
 function Native.sample_snow(points)
     if #points == 0 or not Native.snow_available() then return nil end
@@ -338,6 +400,11 @@ function Native.sample_snow(points)
     local cls = StaticFindObject('/Script/SkiResortSimulator.SnowStateCache')
     if not cache_object or not valid(cls) then return nil end
     local ok, rows = pcall(function()
+        if sampler.reader == 'core' then
+            local batch = {}
+            for i = 1, math.min(core.most, #points) do batch[i] = points[i] end
+            return core_rows(cache_object, cls, batch)
+        end
         local batch = {}
         for i = 1, math.min(job.most, #points) do batch[i] = points[i] end
         local parts = {string.pack('<c4I4I8I8I4I4', 'SKSN', job.version, cache_object:GetAddress(), cls:GetAddress(), #batch, 0)}
@@ -392,6 +459,7 @@ end
 -- The reader's own one-line status ("ok", "unsupported: ...", "error: ..."), for the report.
 function Native.snow_detail()
     load_sampler()
+    if sampler.reader == 'core' then return string.format('%s: %s', core.version or 'PatrolCore', sampler.detail or core.status or '?') end
     return sampler.detail or read_status() or (sampler.state == 'ready' and 'not used yet' or sampler.reason)
 end
 

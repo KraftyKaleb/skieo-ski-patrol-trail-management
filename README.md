@@ -99,13 +99,15 @@ Install it from the Mods menu / Mod Manager, or by hand: unzip `ski-patrol-trail
 (or add an empty `enabled.txt` to the folder). It loads when the game starts. The mod's `Id` and
 folder name are `ski-patrol-trail-management`; keep them.
 
-**Snow cover readings** come from a small native library that ships with the mod,
-`Native/PatrolSnow.dll` (source and build line in `Native/`). Lua can't read the game's
-snow, so the library reads the game's CPU snow tiles, read-only and on the game thread.
+**Snow cover readings** come from native code that ships with the mod. Since 0.5 that is
+`dlls/main.dll`, a small UE4SS C++ mod (PatrolCore, source in `Native/PatrolCore/`) that UE4SS
+starts next to the Lua scripts. It reads the snow inside the game in one call per run, with no
+files in between. When it isn't loaded, the mod falls back to `Native/PatrolSnow.dll`, which
+answers through files and is slower. Lua can't read the game's snow, so both read the game's CPU snow tiles, read-only and on the game thread.
 Before it touches any memory it checks four exact code fingerprints of the game's own
 snow cache routines, so on a game build it doesn't recognise it refuses and the
 thin-cover rule turns itself off (the report and the trail panel say so). Nothing in the
-game is changed. It talks to Lua through three small files in `%LOCALAPPDATA%`
+game is changed. The fallback talks to Lua through three small files in `%LOCALAPPDATA%`
 (`Ski-E-O-Mod-ski-patrol-trail-management-snow.job`, `.bin`, `.status`). The snow reading code is derived
 from the skieomod loader's sampler (BSD-3-Clause, see `Native/LICENSE-skieomod`); you do
 not need that loader.

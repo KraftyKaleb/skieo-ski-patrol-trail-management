@@ -498,6 +498,42 @@ assert(Patrol.fmt.imperial == false, 'automatic without en-US culture is metric'
 subsystems.SkiResortGameUserSettings = nil
 assert(Patrol.cfg.units == 'auto')
 
+-- The C++ mod (PatrolCore, dlls/main.dll) adds PatrolCoreSnow before main.lua runs: then no files are used and a
+-- whole run goes in one call.
+do
+    local calls, biggest = 0, 0
+    PatrolCoreInfo = function() return 'PatrolCore 0.1.0', 'ok' end
+    PatrolCoreSnow = function(owner, cls, points)
+        assert(owner == snow_cache:GetAddress() and cls == 0x9000, 'cache and class addresses')
+        assert(type(points) == 'string' and #points % 16 == 0 and #points > 0, 'packed points')
+        calls, biggest = calls + 1, math.max(biggest, #points // 16)
+        local out = {}
+        for i = 1, #points // 16 do
+            local x, y = string.unpack('<dd', points, 1 + (i - 1) * 16)
+            out[i] = string.pack('<ffff', 1, snow_depth(x, y) - 10, 10, 260)
+        end
+        return table.concat(out), 'ok'
+    end
+    local jobs_before = jobs
+    logs = {}
+    Patrol = start()
+    pump(3, 0.1)
+    keys.F9(); pump(1, 0.1)
+    assert(jobs == jobs_before, 'no file jobs with the C++ reader')
+    assert(calls > 0 and biggest > 0, 'the C++ reader was used')
+    assert(logged('Snow reader: PatrolCore') and logged('available %(PatrolCore 0.1.0: ok%)'), 'report names the C++ reader')
+    assert(logged('"Low Traverse": .* cover 120 cm'), 'cover read through the C++ reader')
+    -- An unsupported build, as the C++ reader sees it.
+    PatrolCoreInfo = function() return 'PatrolCore 0.1.0', 'unsupported: this game build\'s snow cache layout is not recognised' end
+    logs = {}
+    Patrol = start()
+    pump(2, 0.1)
+    keys.F9(); pump(1, 0.1)
+    assert(logged('thin%-cover rule is off: the snow reader doesn\'t recognise this game build'), 'core unsupported explained')
+    assert(jobs == jobs_before, 'an unsupported C++ reader does not fall back to files')
+    PatrolCoreInfo, PatrolCoreSnow = nil, nil
+end
+
 -- A game build the reader doesn't recognise: it says so, and the patrol stops asking.
 local asked = 0
 package.loadlib = function()
