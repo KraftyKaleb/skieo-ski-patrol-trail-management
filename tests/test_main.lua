@@ -151,7 +151,7 @@ local subsystems = {TimeSubsystem = time, WeatherSubsystem = weather, GroomingSu
 FindAllOf = function(name) return subsystems[name] and {subsystems[name]} or nil end
 
 -- The mod's own snow reader (Native/PatrolSnow.dll): reads the SKSN v2 job, writes results and a status line.
-local function snow_depth(x, y) return y >= 40000 and 15 or 120 end
+local function snow_depth(x, y) return y >= 39000 and 15 or 120 end   -- Low Traverse (y = 400 m, 20 m wide) is thin
 local jobs = 0
 package.loadlib = function(path, symbol)
     assert(path == MODS_DIR .. 'ski-patrol-trail-management/Native/PatrolSnow.dll', 'snow DLL path: ' .. path)
@@ -196,13 +196,20 @@ RegisterConsoleCommandHandler = function(name, fn) commands[name] = fn end
 local function pump(n, hours)
     for _ = 1, n or 1 do
         local item = table.remove(queue, 1)
-        assert(item and item.ms == 2000, 'patrol loop scheduled every 2 s')
+        assert(item and item.ms == 1000, 'patrol loop scheduled every second')
         game.hours = game.hours + (hours or 0)
         item.fn()
         assert(#queue == 1, 'exactly one pending tick')
     end
 end
 local function closed(id) return trails[id].bManuallyDisabled end
+-- Since 0.3 the patrol spreads its work over several checks and reads only a few runs and snow points per
+-- check, so a big resort never stutters. This scenario is about decisions, so it does everything every check.
+do
+    local f = assert(io.open(SCRIPTS .. 'config.lua', 'w'))
+    f:write('return {spread = 1, runs_per_tick = 100, snow_points_per_tick = 10000, cover_refresh_seconds = 15}\n')
+    f:close()
+end
 local function start()
     queue, frame_loops = {}, {}
     for _, name in ipairs({'patrol_rules', 'patrol_native', 'patrol_store', 'patrol_panel'}) do package.loaded[name] = nil end
@@ -237,7 +244,7 @@ do
     f:close()
 end
 local Patrol = start()
-assert(logged('%[Ski Patrol%] 0%.1%.0 loaded'), 'startup message')
+assert(logged('%[Ski Patrol%] [%d.]+ loaded'), 'startup message')
 assert(keys.F9 and keys['F9+CONTROL'] and commands.skipatrol, 'hotkeys and console command')
 assert(shared['SkiEOMods.enabled.ski-patrol-trail-management'] == true, 'live flag published under the folder name')
 
@@ -245,7 +252,7 @@ assert(shared['SkiEOMods.enabled.ski-patrol-trail-management'] == true, 'live fl
 pump(1)
 assert(closed(5) and not closed(1) and not closed(2) and not closed(3), 'thin cover closes Low Traverse')
 assert(not closed(6) and Patrol.runs['6@0,500'] and not Patrol.runs['6@0,500'].mem.owned, 'a run with no switches on is never closed')
-assert(logged('"Low Traverse" closed: thin snow cover %(15 cm%)'), 'closure logged')
+assert(logged('"Low Traverse" closed: thin snow from 0 m to [%d]+ m down the run %(15 cm at the thinnest%)'), 'closure logged')
 assert(jobs >= 5, 'snow sampled through the loader DLL')
 local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
@@ -317,8 +324,10 @@ edit_tab:AddChildToVerticalBox(widget('HorizontalBox'))
 local name_label = widget('TextBlock', {text = 'Summit Couloir'})
 local panel = widget('TrailEditWidget', {WidgetTree = widget('WidgetTree'), EditTabContent = edit_tab,
     OpenClosedToggleLabel = switch_label, TrailNameLabel = name_label})
-assert(new_object['/Script/SkiResortSimulator.TrailEditWidget'], 'waits for the trail panel')
-new_object['/Script/SkiResortSimulator.TrailEditWidget'](panel)
+-- The patrol looks for the open panel itself (FindAllOf, on the game thread).
+panel.GetAddress = function() return 0x7000 end
+panel.GetWorld = function() return world end
+subsystems.TrailEditWidget = panel
 frames(30)
 local section = edit_tab.children[2]
 assert(section and section.kind == 'VerticalBox' and section.children[1].text == 'Ski patrol', 'section under the switch')
@@ -390,7 +399,7 @@ assert(Patrol.game_closure('Closed by you') == nil and Patrol.game_closure('Open
 assert(Patrol.game_closure('[Closed: No Snow] ') and Patrol.game_closure('Closed: something new'):find('something new'))
 -- A run never configured shows every switch off; clicking turns one on.
 name_label.text = 'Fresh Run'
-frames(1)
+frames(5)        -- the switches wait a few frames after the panel changes run
 assert(toggle(3).content.text == 'Thin snow: off' and note.text:find('not set to close'), 'default off: ' .. note.text)
 click_toggle(3)
 assert(toggle(3).content.text == 'Thin snow: on')
@@ -433,7 +442,7 @@ assert(closed(4), 'but not yours')
 logs = {}
 keys.F9()
 pump(1, 0.1)
-assert(logged('Report %(version 0%.1%.0%) %(patrol paused%)'), 'report header')
+assert(logged('Report %(version [%d.]+%) %(patrol paused%)'), 'report header')
 assert(logged('"Closed By Me": .* closed by you'), 'report lists player closure')
 assert(logged('Snow cover readings: available'), 'report shows sampler')
 local out = {}

@@ -16,10 +16,20 @@ Rules.DEFAULTS = {
     spread = 3,
     -- Snow points read per check (about 0.15 ms each; a run has up to 64).
     snow_points_per_tick = 32,
-    snow_sample_spacing_m = 25,
-    -- Snow is read at up to this many stations along a run, each at the line and `snow_edge_offset_m` to either
-    -- side (0 = the line only). A station counts as its thinnest point.
-    snow_stations = 64,
+    -- A cross-section of the run is read every this many metres (more apart on long runs, see snow_stations).
+    snow_sample_spacing_m = 10,
+    -- Snow is read at up to this many cross-sections along a run.
+    snow_stations = 128,
+    -- Each cross-section has this many points spread across the run's own width (the game's corridor width).
+    -- Points the game says are outside the run are left out. Without a width the points are the line and
+    -- `snow_edge_offset_m` to either side.
+    snow_lane_points = 5,
+    -- A cross-section is skiable when some lane this wide across it has enough snow; its depth is that lane's.
+    -- So a thin edge, a dug-out spot by a lift or a hut beside the run never closes the run by itself.
+    snow_lane_m = 5,
+    -- Try reading every segment of a run (AdditionalCurves). Off: only the first segment is read, because
+    -- reading the others crashed the game on CL8198 with UE4SS 4.0 in an earlier version. Experimental.
+    read_all_segments = false,
     -- F10 shows a dot on the run at every station (a widget on the screen, nothing is spawned in the world).
     snow_overlay = true,
     snow_edge_offset_m = 3,
@@ -49,7 +59,12 @@ Rules.DEFAULTS = {
     thin_cover = true,
     thin_close_cm = 25,
     thin_open_cm = 35,
-    thin_percentile = 10,                      -- judge the run by its worst 10 %
+    thin_percentile = 10,                      -- (not used any more; kept so old config files still load)
+    -- Close only when cross-sections without a skiable lane run on for this long; reopen when no stretch this
+    -- long is below thin_open_cm.
+    thin_stretch_m = 20,
+    -- With no snow reading, a thin-snow closure is kept this long (game hours) before it is let go.
+    snow_unknown_hold_hours = 2,
 
     -- Close a run while a snowcat is grooming it.
     grooming = true,
@@ -107,7 +122,11 @@ function Rules.config(user, warn)
     cfg.snow_points_per_tick = math.max(1, math.floor(cfg.snow_points_per_tick))
     cfg.spread = math.max(1, math.floor(cfg.spread))
     cfg.snow_sample_spacing_m = math.max(5, cfg.snow_sample_spacing_m)
-    cfg.snow_stations = math.max(4, math.min(128, math.floor(cfg.snow_stations)))
+    cfg.snow_stations = math.max(4, math.min(256, math.floor(cfg.snow_stations)))
+    cfg.snow_lane_points = math.max(1, math.min(9, math.floor(cfg.snow_lane_points)))
+    cfg.snow_lane_m = math.max(0, cfg.snow_lane_m)
+    cfg.thin_stretch_m = math.max(0, cfg.thin_stretch_m)
+    cfg.snow_unknown_hold_hours = math.max(0, cfg.snow_unknown_hold_hours)
     cfg.snow_edge_offset_m = math.max(0, math.min(15, cfg.snow_edge_offset_m))
     cfg.pitch_window_m = math.max(5, cfg.pitch_window_m)
     if cfg.units ~= 'auto' and cfg.units ~= 'metric' and cfg.units ~= 'imperial' then
@@ -149,6 +168,8 @@ function Rules.polyline(curves, step)
     local points = {}
     for _, curve in ipairs(curves) do
         local a, c, b = curve[1], curve[2], curve[3]
+        local w0 = finite(curve.w0) and curve.w0 > 0 and curve.w0 or nil
+        local w1 = finite(curve.w1) and curve.w1 > 0 and curve.w1 or w0
         local chord = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2 + (b.z - a.z) ^ 2)
         local n = math.max(1, math.min(200, math.ceil(chord / step)))
         for i = (#points == 0 and 0 or 1), n do
@@ -158,6 +179,7 @@ function Rules.polyline(curves, step)
                 x = u * u * a.x + 2 * u * t * c.x + t * t * b.x,
                 y = u * u * a.y + 2 * u * t * c.y + t * t * b.y,
                 z = u * u * a.z + 2 * u * t * c.z + t * t * b.z,
+                w = w0 and (w0 + (w1 - w0) * t) or nil,
             }
         end
     end
@@ -188,76 +210,195 @@ function Rules.profile(points, window_m)
     return {length_m = length / 100, drop_m = drop / 100, pitch_deg = pitch}
 end
 
--- Evenly spaced stations along the run for snow samples (at most `limit` stations). With `edge_cm` > 0 each
--- station is three points: the line itself and one a little to either side, because a run is as wide as
--- the skiers use it and the snow at its edges is often thinner than on the line. The result is the flat list
--- of points, each {x, y, z, station, side (0 line, -1 left, 1 right)}.
-function Rules.sample_points(points, spacing_m, limit, edge_cm)
+-- Cross-sections ("stations") evenly spaced along the run, at most `limit` of them, for snow samples.
+-- opts.lanes: points across the run where its width is known (`w` on the polyline points, the game's corridor
+-- width in cm), spread over 90 % of it; opts.edge_cm: without a width, the line and this far to either side
+-- (0 = the line only). The result is the flat list of points, each
+-- {x, y, z, station, lane (1 = left .. n = right), offset (cm, left negative), side (-1, 0, 1), along (cm)}.
+-- `opts` may also be a number (edge_cm), as before.
+function Rules.sample_points(points, spacing_m, limit, opts)
     limit = limit or 64
+    if type(opts) ~= 'table' then opts = {edge_cm = opts} end
     local spacing = spacing_m * 100
-    local out, carried = {}, 0
+    local out, carried, along = {}, 0, 0
     if #points == 0 then return out end
-    local function station(a, b, t)
+    local function station(a, b, t, at_along)
         local dx, dy = b.x - a.x, b.y - a.y
         local d = math.sqrt(dx * dx + dy * dy)
-        local at = {x = a.x + dx * t, y = a.y + dy * t, z = (a.z or 0) + ((b.z or 0) - (a.z or 0)) * t}
+        local at = {x = a.x + dx * t, y = a.y + dy * t, z = (a.z or 0) + ((b.z or 0) - (a.z or 0)) * t, along = at_along}
+        if a.w and b.w then at.w = a.w + (b.w - a.w) * t else at.w = a.w or b.w end
         if d > 0 then at.nx, at.ny = -dy / d, dx / d else at.nx, at.ny = 0, 0 end
         return at
     end
     local first = points[2] or points[1]
-    out[1] = station(points[1], first, 0)
+    out[1] = station(points[1], first, 0, 0)
     for i = 2, #points do
         local a, b = points[i - 1], points[i]
         local d = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
         local s = spacing - carried
         while s <= d do
-            out[#out + 1] = station(a, b, s / d)
+            out[#out + 1] = station(a, b, s / d, along + s)
             s = s + spacing
         end
         carried = d - (s - spacing)
+        along = along + d
     end
     local last, before = points[#points], points[#points - 1] or points[#points]
-    if out[#out].x ~= last.x or out[#out].y ~= last.y then out[#out + 1] = station(before, last, 1) end
+    if out[#out].x ~= last.x or out[#out].y ~= last.y then out[#out + 1] = station(before, last, 1, along) end
     if #out > limit then
         local thinned = {}
         for i = 1, limit do thinned[i] = out[1 + math.floor((i - 1) * (#out - 1) / (limit - 1) + 0.5)] end
         out = thinned
     end
     local flat = {}
+    local lanes = math.max(1, math.floor(opts.lanes or 1))
     for i, at in ipairs(out) do
-        flat[#flat + 1] = {x = at.x, y = at.y, z = at.z, station = i, side = 0}
-        if edge_cm and edge_cm > 0 and (at.nx ~= 0 or at.ny ~= 0) then
-            flat[#flat + 1] = {x = at.x + at.nx * edge_cm, y = at.y + at.ny * edge_cm, z = at.z, station = i, side = -1}
-            flat[#flat + 1] = {x = at.x - at.nx * edge_cm, y = at.y - at.ny * edge_cm, z = at.z, station = i, side = 1}
+        local offsets = {0}
+        if at.nx == 0 and at.ny == 0 then
+            offsets = {0}
+        elseif at.w and lanes > 1 then
+            offsets = {}
+            local half = at.w * 0.45
+            for k = 1, lanes do offsets[k] = -half + 2 * half * (k - 1) / (lanes - 1) end
+        elseif opts.edge_cm and opts.edge_cm > 0 then
+            offsets = {-opts.edge_cm, 0, opts.edge_cm}
+        end
+        for k, off in ipairs(offsets) do
+            -- The normal (nx, ny) points to the left of the direction of travel.
+            flat[#flat + 1] = {x = at.x + at.nx * -off, y = at.y + at.ny * -off, z = at.z, station = i, lane = k,
+                offset = off, side = off < 0 and -1 or (off > 0 and 1 or 0), along = at.along, width = at.w}
         end
     end
     return flat
 end
 
--- One reading per station from the readings of every point (same order as `points`): the thinnest of its points
--- ({total = cm}), or false when none of them has data.
-function Rules.stations(points, rows)
+-- The depth of the best lane across one cross-section. `cells` = {offset (cm), depth (cm) or nil} left to right;
+-- a point without a reading splits the cross-section. Each point stands for a strip as wide as the gap between
+-- points. A lane is the fewest neighbouring points whose strips are together at least `lane_cm` wide (all of
+-- them when the run is narrower), and counts as its thinnest point; the best lane is the deepest of those.
+-- nil when no point has a reading.
+function Rules.best_lane(cells, lane_cm)
+    local gap
+    for i = 2, #cells do
+        local d = cells[i].offset - cells[i - 1].offset
+        if d > 0 and (gap == nil or d < gap) then gap = d end
+    end
+    gap = gap or lane_cm
+    local best
+    local group = {}
+    local function consider(low) if best == nil or low > best then best = low end end
+    local function finish()
+        local n = #group
+        if n == 0 then return end
+        if group[n].offset - group[1].offset + gap < lane_cm then
+            local low = math.huge
+            for _, c in ipairs(group) do low = math.min(low, c.depth) end
+            consider(low)
+        else
+            for i = 1, n do
+                local low, j = math.huge, i
+                while j <= n do
+                    low = math.min(low, group[j].depth)
+                    if group[j].offset - group[i].offset + gap >= lane_cm then break end
+                    j = j + 1
+                end
+                if j > n then break end            -- no lane this wide starts here
+                consider(low)
+            end
+        end
+        group = {}
+    end
+    for _, c in ipairs(cells) do
+        if c.depth ~= nil and finite(c.depth) then group[#group + 1] = c else finish() end
+    end
+    finish()
+    return best
+end
+
+-- One reading per cross-section from the readings of its points (`rows`, same order as `points`; a row is
+-- {total = cm} or false). `total` is the best lane's depth (false when nothing was read), `thinnest` the
+-- thinnest point; line, left and right are the middle point and the two outer ones (for the snow map).
+function Rules.stations(points, rows, lane_cm)
+    lane_cm = lane_cm or 500
     local out, order = {}, {}
     for i, p in ipairs(points) do
         local st = out[p.station]
         if not st then
-            st = {x = p.x, y = p.y, z = p.z, depth = nil, line = nil, left = nil, right = nil}
+            st = {x = p.x, y = p.y, z = p.z, along = p.along, width = p.width, cells = {}}
             out[p.station] = st
             order[#order + 1] = p.station
         end
         local row = rows[i]
-        if row and finite(row.total) then
-            if p.side == 0 then st.line = row.total elseif p.side < 0 then st.left = row.total else st.right = row.total end
-            if st.depth == nil or row.total < st.depth then st.depth = row.total end
-        end
+        local depth = row and finite(row.total) and row.total or nil
+        st.cells[#st.cells + 1] = {offset = p.offset or (p.side or 0), depth = depth, side = p.side or 0}
+        if p.side == 0 or p.offset == 0 then st.x, st.y = p.x, p.y end
     end
     local list = {}
     for _, k in ipairs(order) do
         local st = out[k]
-        list[#list + 1] = st.depth and {station = k, total = st.depth, line = st.line, left = st.left, right = st.right, x = st.x, y = st.y, z = st.z}
-            or {station = k, total = false, x = st.x, y = st.y, z = st.z}
+        table.sort(st.cells, function(a, b) return a.offset < b.offset end)
+        local thinnest, line = nil, nil
+        local mid = st.cells[math.floor((#st.cells + 1) / 2)]
+        for _, c in ipairs(st.cells) do
+            if c.depth and (thinnest == nil or c.depth < thinnest) then thinnest = c.depth end
+        end
+        line = mid and mid.depth
+        local lane = Rules.best_lane(st.cells, lane_cm)
+        local depths = {}
+        for i, c in ipairs(st.cells) do depths[i] = c.depth end
+        list[#list + 1] = {station = k, total = lane or false, thinnest = thinnest, line = line,
+            left = st.cells[1] and st.cells[1].depth, right = st.cells[#st.cells] and st.cells[#st.cells].depth,
+            depths = depths, x = st.x, y = st.y, z = st.z, along = st.along, width = st.width}
     end
     return list
+end
+
+-- The longest stretch of the run whose cross-sections are all below `below_cm` (a cross-section without a
+-- reading ends a stretch). Each cross-section stands for the run halfway to its neighbours. Returns the length
+-- in m and where it starts and ends (m from the top), or 0.
+function Rules.thin_stretch(stations, below_cm)
+    local best, best_from, best_to = 0, nil, nil
+    local n = #stations
+    local function edge(i, side)
+        local st, other = stations[i], stations[i + side]
+        if not (st.along and other and other.along) then return st.along or 0 end
+        return (st.along + other.along) / 2
+    end
+    local i = 1
+    while i <= n do
+        local st = stations[i]
+        if st.total and st.total < below_cm then
+            local j = i
+            while j + 1 <= n and stations[j + 1].total and stations[j + 1].total < below_cm do j = j + 1 end
+            local from, to = edge(i, -1), edge(j, 1)
+            if i == 1 then from = stations[1].along or 0 end
+            if j == n then to = stations[n].along or to end
+            local length = (to - from) / 100
+            if j == i and length <= 0 then length = 0 end
+            if length > best then best, best_from, best_to = length, from / 100, to / 100 end
+            i = j + 1
+        else
+            i = i + 1
+        end
+    end
+    return best, best_from, best_to
+end
+
+-- What the thin-snow rule needs to know about a run, from its cross-sections: nil when fewer than 60 % of
+-- them could be read. cover = the shallowest best lane (for the report); thin_m / thin_from / thin_to = the
+-- longest stretch below thin_close_cm; open_m = the longest stretch below thin_open_cm.
+function Rules.snow(stations, cfg)
+    local known, cover = 0, nil
+    for _, st in ipairs(stations) do
+        if st.total and finite(st.total) then
+            known = known + 1
+            if cover == nil or st.total < cover then cover = st.total end
+        end
+    end
+    if #stations == 0 or known < math.max(1, math.ceil(#stations * 0.6)) then return nil end
+    local thin_m, from, to = Rules.thin_stretch(stations, cfg.thin_close_cm)
+    local open_m = Rules.thin_stretch(stations, cfg.thin_open_cm)
+    return {cover = cover, thin_m = thin_m, thin_from = from, thin_to = to, open_m = open_m, known = known, count = #stations}
 end
 
 -- Snow cover of a run from samples ({total=cm} or false). Returns the given
@@ -372,12 +513,20 @@ Rules.REASONS = {
         id = 'thin_cover',
         label = 'Thin snow',
         enabled = function(cfg) return cfg.thin_cover end,
-        active = function(run, c) return c.cover ~= nil and c.cover < c.cfg.thin_close_cm end,
-        -- Without a reading the patrol cannot justify the closure.
-        clear = function(run, c) return c.cover == nil or c.cover >= c.cfg.thin_open_cm end,
-        hold = function() return 0 end,
+        -- Closes when the run has a stretch at least thin_stretch_m long with no skiable lane.
+        active = function(run, c) return c.snow ~= nil and c.snow.thin_m > 0 and c.snow.thin_m >= c.cfg.thin_stretch_m end,
+        clear = function(run, c) return c.snow == nil or c.snow.open_m == 0 or c.snow.open_m < c.cfg.thin_stretch_m end,
+        -- Without a reading the patrol can't justify the closure for ever, but a reading that drops out for a
+        -- moment must not reopen the run either: it is kept snow_unknown_hold_hours first.
+        hold = function(c) return c.snow == nil and c.cfg.snow_unknown_hold_hours or 0 end,
         text = function(run, c)
-            return c.cover and ('thin snow cover (' .. (c.units or Rules.METRIC).depth(c.cover) .. ')') or 'thin snow cover'
+            local fmt = c.units or Rules.METRIC
+            local snow = c.snow
+            if snow and snow.thin_m > 0 and snow.thin_from then
+                return string.format('thin snow from %s to %s down the run (%s at the thinnest)',
+                    fmt.length(snow.thin_from), fmt.length(snow.thin_to), fmt.depth(snow.cover))
+            end
+            return snow and ('thin snow cover (' .. fmt.depth(snow.cover) .. ')') or 'thin snow cover'
         end,
     },
     {

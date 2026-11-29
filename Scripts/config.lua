@@ -15,6 +15,11 @@ return {
     -- Thin cover: close below, reopen at or above (cm).
     -- thin_close_cm = 25,
     -- thin_open_cm = 35,
+    -- ...for a stretch at least this long (m) with no 5 m lane that deep.
+    -- thin_stretch_m = 20,
+    -- snow_lane_m = 5,
+    -- Experimental: read every segment of a run, not just the first.
+    -- read_all_segments = false,
 
     -- grooming = true,
     -- cold_close_c = -30,

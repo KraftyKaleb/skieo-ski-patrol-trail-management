@@ -103,7 +103,19 @@ end
 
 local function curve(v)
     v = unwrap(v)
-    return {point(v.StartPoint), point(v.ControlPoint), point(v.Endpoint)}
+    local c = {point(v.StartPoint), point(v.ControlPoint), point(v.Endpoint)}
+    -- The corridor width at each end (cm), where the game has it.
+    pcall(function() c.w0, c.w1 = tonumber(v.CorridorWidth), tonumber(v.EndCorridorWidth) end)
+    return c
+end
+
+-- true/false: whether the game counts this position as part of the trail's corridor; nil if it can't say.
+function Native.in_corridor(id, x, y, z)
+    local map = subsystem('TrailMapSubsystem')
+    if not map then return nil end
+    local ok, inside = pcall(function() return map:IsPositionInCorridor({X = x, Y = y, Z = z or 0}, id) end)
+    if not ok or inside == nil then return nil end
+    return inside and true or false
 end
 
 -- The patrol's copy of each trail, kept between checks. Reading a trail out of the game is slow, so a check only
@@ -117,7 +129,7 @@ function Native.forget_trails() known = {}; scans = 0; last_total = 0 end
 -- `limit`: how many trails to read in full this check (nil: all). Returns the list, and `partial` = true when
 -- some of them are older copies. Trails not read yet since the resort loaded are left out until their turn.
 -- `fresh` marks the ones read in this check.
-function Native.trails(limit)
+function Native.trails(limit, all_segments)
     local map = subsystem('TrailMapSubsystem')
     if not map then return nil end
     scans = scans + 1
@@ -152,7 +164,16 @@ function Native.trails(limit)
             pcall(function() copy.name = info.DisplayName:ToString() end)
             pcall(function() copy.disabled = info.bManuallyDisabled and true or false end)
             pcall(function() copy.curves[1] = curve(info.Curve) end)
-            -- Only the first curve is read. Never touch info.AdditionalCurves:
+            if all_segments and #copy.curves > 0 then
+                -- Experimental (config read_all_segments): read the other segments the way SnowblowersPlus does,
+                -- by length and index, never ForEach. See the warning below.
+                pcall(function()
+                    local extra = info.AdditionalCurves
+                    local n = #extra
+                    for i = 1, math.min(n, 64) do copy.curves[#copy.curves + 1] = curve(extra[i]) end
+                end)
+            end
+            -- Unless read_all_segments is on, only the first curve is read. Never touch info.AdditionalCurves:
             -- on game build CL8198 with UE4SS 4.0, that array's element
             -- property comes back null when the trail info is read out of
             -- RegisteredTrails, and iterating it (or indexing it) makes

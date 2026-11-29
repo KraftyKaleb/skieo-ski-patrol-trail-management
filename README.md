@@ -14,7 +14,7 @@ them have cleared (and it has been closed for at least half a game hour):
 | --- | --- | --- |
 | **Avalanche danger** | The resort's danger level reaches 3 and the run has a 30° pitch, 25° at level 4, 20° at level 5. | The danger drops below that, plus **2 game hours of control work**. If the danger rises again during control work, the wait starts over. |
 | **Blizzard** | Native blizzard weather, on runs with a 22° pitch or a native expert/extreme rating. | 1 game hour after the blizzard ends. |
-| **Thin cover** | The thinnest 10 % of the run has less than 25 cm of snow. | 35 cm or more. |
+| **Thin snow** | For 20 m or more in a row, no 5 m wide lane across the run has 25 cm of snow. | No 20 m stretch is below 35 cm. Without a snow reading the closure is kept 2 game hours, then let go. |
 | **Grooming** | A snowcat grooming job is active on the run. | The job ends. A job that runs longer than 4 hours is ignored, so a run can't stay closed for good. |
 | **Extreme cold** | −30 °C at the top of the run. | −26 °C. |
 
@@ -28,7 +28,15 @@ more of new snow (wet snow).
 **Steepness** is measured from the run's own geometry: the steepest average pitch
 over any 20 m section. The game's difficulty rating is used too, where it's
 available. Only a run's **first segment** is measured: reading the rest of a
-multi-segment run crashes the game on build CL8198 with UE4SS 4.0..
+multi-segment run crashes the game on build CL8198 with UE4SS 4.0. (`read_all_segments = true` in
+`config.lua` tries it the way SnowblowersPlus does; experimental.)
+
+**How snow is read.** A cross-section of the run is read every 10 m, with 5 points spread across the run's
+own width (the game's corridor width). Points the game says are outside the run are left out. A
+cross-section is skiable when some 5 m wide lane across it has enough snow, so a thin edge, a dug-out spot
+by a lift or a hut beside the run never closes it on its own, wherever it is on the run. The run closes only
+when cross-sections without such a lane go on for 20 m. F10 writes the snow map: every cross-section, the
+thin stretch, and the points across the shallowest one.
 
 **Your closures win.** The patrol never opens a run you closed. If you reopen a
 run the patrol closed, it leaves that run alone for 24 game hours.
@@ -126,6 +134,10 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `storm_clear_hours` | 1 | Wait after a blizzard. |
 | `thin_cover` | `true` | Use the thin-cover rule. |
 | `thin_close_cm`, `thin_open_cm` | 25, 35 | Close and reopen depths. |
+| `thin_stretch_m` | 20 | How long a thin stretch must be to close the run (and to keep it closed, at the reopen depth). |
+| `snow_lane_m`, `snow_lane_points` | 5, 5 | Width of a skiable lane, and points read across the run. |
+| `snow_sample_spacing_m`, `snow_stations` | 10, 128 | Metres between cross-sections, and the most cross-sections on one run. |
+| `snow_unknown_hold_hours` | 2 | How long a thin-snow closure is kept while the snow can't be read. |
 | `grooming`, `grooming_max_hours` | `true`, 4 | Close during grooming. |
 | `cold`, `cold_close_c`, `cold_open_c` | `true`, −30, −26 | Extreme cold. |
 | `min_closed_hours` | 0.5 | Shortest closure. |

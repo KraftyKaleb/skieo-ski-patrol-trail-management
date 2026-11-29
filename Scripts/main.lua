@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.17'
+local VERSION = '0.4.0'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -85,11 +85,13 @@ local function prepare(run, trail)
         run.signature = sig
         local line = Rules.polyline(trail.curves, 500)
         run.profile = Rules.profile(line, Patrol.cfg.pitch_window_m)
-        run.samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations, Patrol.cfg.snow_edge_offset_m * 100)
+        run.samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
+            {lanes = Patrol.cfg.snow_lane_points, edge_cm = Patrol.cfg.snow_edge_offset_m * 100})
+        run.order = nil
         run.snow_map = nil
         run.top = line[1]
         for _, p in ipairs(line) do if p.z > run.top.z then run.top = p end end
-        run.cover, run.next_cover = nil, Patrol.tick
+        run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick
     end
     run.trail = trail
     trail.pitch_deg = run.profile.pitch_deg
@@ -193,7 +195,7 @@ local function context(run, now, temperature, grooming)
     return {
         allowed = Patrol.settings[run.key] or {},
         cfg = Patrol.cfg, now = now, weather = Patrol.weather, danger = Patrol.danger,
-        cover = run.cover, temperature = temperature, enabled = Patrol.enabled,
+        cover = run.cover, snow = run.snow, temperature = temperature, enabled = Patrol.enabled,
         grooming_flag = grooming, units = Patrol.fmt,
     }
 end
@@ -289,7 +291,7 @@ local function stations_so_far(s, upto)
     for i, p in ipairs(run.samples) do
         if got[i] ~= nil then points[#points + 1] = p; rows[#rows + 1] = got[i] end
     end
-    return Rules.stations(points, rows)
+    return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100)
 end
 
 local function advance_sampling(refresh)
@@ -324,10 +326,28 @@ local function advance_sampling(refresh)
         local n = math.min(budget, limit - s.pos + 1, 64)
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
-        local rows = Native.sample_snow(slice)
+        -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).
+        local inside = {}
+        for _, p in ipairs(slice) do
+            if p.inside == nil then
+                local answer = Native.in_corridor(run.trail.id, p.x, p.y, p.z)
+                p.inside = answer == nil and 'unknown' or answer
+            end
+            if p.inside ~= false then inside[#inside + 1] = p end
+        end
+        local rows = #inside > 0 and Native.sample_snow(inside) or {}
+        if rows and #inside > 0 then
+            local all, k = {}, 0
+            for i, p in ipairs(slice) do
+                if p.inside ~= false then k = k + 1; all[i] = rows[k] else all[i] = false end
+            end
+            rows = all
+        elseif rows then
+            for i = 1, n do rows[i] = false end
+        end
         budget = budget - n
         if not rows then
-            run.cover, run.next_cover = nil, Patrol.tick + refresh
+            run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick + refresh
             Patrol.sampling = nil
             return
         end
@@ -335,14 +355,15 @@ local function advance_sampling(refresh)
         s.pos = s.pos + n
         if s.pos > total or (s.pos > run.coarse_n and not s.full and not s.refining) then
             local stations = stations_so_far(s, s.pos - 1)
-            local cover = Rules.cover(stations, Patrol.cfg.thin_percentile)
+            local snow = Rules.snow(stations, Patrol.cfg)
+            local cover = snow and snow.cover
             local deep = cover ~= nil and cover >= Patrol.cfg.thin_open_cm + 30
             if s.pos > total or deep or s.refining == false then
                 run.snow_map = {stations = stations, tick = Patrol.tick}
                 if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then
                     log(string.format('Snow read: %s done after %d of %d points, cover %s (tick %d)', name_of(run), s.pos - 1, total, tostring(cover), Patrol.tick))
                 end
-                run.cover = cover
+                run.cover, run.snow = cover, snow
                 run.next_cover = Patrol.tick + refresh * ((deep and s.pos <= total) and 3 or 1)
                 Patrol.sampling = nil
             else
@@ -367,8 +388,9 @@ function Patrol.snow_map()
     local names = {}
     for k in pairs(Patrol.runs) do names[#names + 1] = k end
     table.sort(names)
-    log(string.format('Snow map: %d runs; %d stations per run at most, line and %.0f m either side; thin below %.0f cm, reopen at %.0f cm (cm)',
-        #names, Patrol.cfg.snow_stations, Patrol.cfg.snow_edge_offset_m, Patrol.cfg.thin_close_cm, Patrol.cfg.thin_open_cm))
+    log(string.format('Snow map: %d runs; a cross-section every %.0f m (%d at most), %d points across the run; a cross-section counts as its best %.0f m lane; closes for %.0f m below %.0f cm, reopens with no %.0f m below %.0f cm (cm)',
+        #names, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations, Patrol.cfg.snow_lane_points, Patrol.cfg.snow_lane_m,
+        Patrol.cfg.thin_stretch_m, Patrol.cfg.thin_close_cm, Patrol.cfg.thin_stretch_m, Patrol.cfg.thin_open_cm))
     local all_stations = {}
     for _, k in ipairs(names) do
         local run = Patrol.runs[k]
@@ -381,11 +403,20 @@ function Patrol.snow_map()
                 parts[#parts + 1] = depth(st.total or nil)
                 if st.total and st.total < worst then worst, worst_at = st.total, i end
             end
-            log(string.format('  %s: cover %s cm; stations top to bottom: %s', name_of(run), depth(run.cover), table.concat(parts, ' ')))
+            local snow = run.snow
+            local segments = #(run.trail.curves or {})
+            log(string.format('  %s: %d segment%s read, best lane %s cm; cross-sections top to bottom: %s', name_of(run), segments,
+                segments == 1 and '' or 's', depth(run.cover), table.concat(parts, ' ')))
+            if snow and snow.thin_m > 0 then
+                log(string.format('    thin (below %.0f cm): %.0f m, from %.0f m to %.0f m down the run', Patrol.cfg.thin_close_cm,
+                    snow.thin_m, snow.thin_from or 0, snow.thin_to or 0))
+            end
             if worst_at then
                 local st = map.stations[worst_at]
-                log(string.format('    thinnest: station %d at %.0f, %.0f (line %s, left %s, right %s)', worst_at, st.x, st.y,
-                    depth(st.line), depth(st.left), depth(st.right)))
+                local across = {}
+                for i, d in ipairs(st.depths or {}) do across[i] = depth(d) end
+                log(string.format('    shallowest: cross-section %d at %.0f, %.0f, %.0f m down, %s wide; left to right: %s', worst_at, st.x, st.y,
+                    (st.along or 0) / 100, st.width and string.format('%.0f m', st.width / 100) or 'width unknown', table.concat(across, ' ')))
             end
             if not only or only == k then
                 for _, st in ipairs(map.stations) do
@@ -467,7 +498,7 @@ function Patrol.step()
     -- Big resorts are examined in turns: only a few runs are read in full per check.
     local trails, partial
     local read_started = os.clock()
-    if clock then trails, partial = Native.trails(Patrol.cfg.runs_per_tick) end
+    if clock then trails, partial = Native.trails(Patrol.cfg.runs_per_tick, Patrol.cfg.read_all_segments) end
     Patrol.timing.read = (os.clock() - read_started) * 1000
     local batch = partial or nil
     if not clock or not trails then Patrol.clock = nil; if flags.report then Patrol.report() end; return end
@@ -540,7 +571,7 @@ function Patrol.step()
         local k = Store.key(trail)
         local run = Patrol.runs[k]
         if batch and not trail.fresh then goto next_run end
-        if not Patrol.cfg.thin_cover then run.cover = nil end
+        if not Patrol.cfg.thin_cover then run.cover, run.snow = nil, nil end
         local _, temperature = Native.weather(run.top.x, run.top.y, run.top.z)
         run.temperature = temperature or summit_temperature
         local grooming = Patrol.cfg.grooming and Native.grooming(trail.id) or false
