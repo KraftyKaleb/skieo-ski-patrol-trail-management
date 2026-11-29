@@ -208,7 +208,7 @@ local function closed(id) return trails[id].bManuallyDisabled end
 -- check, so a big resort never stutters. This scenario is about decisions, so it does everything every check.
 do
     local f = assert(io.open(SCRIPTS .. 'config.lua', 'w'))
-    f:write('return {spread = 1, runs_per_tick = 100, snow_points_per_tick = 10000, cover_refresh_seconds = 15}\n')
+    f:write('return {spread = 1, runs_per_tick = 100, snow_points_per_tick = 10000, snow_ms_per_tick = 12, cover_refresh_seconds = 15}\n')
     f:close()
 end
 local function start()

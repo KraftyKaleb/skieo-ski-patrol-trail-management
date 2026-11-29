@@ -144,7 +144,8 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `units` | `'auto'` | Units in messages: `'auto'` (the game's Measurement System), `'metric'` or `'imperial'`. |
 | `trail_panel` | `true` | Show the Ski patrol section in the trail panel. Set `false` (and restart the game) if it causes any trouble. |
 | `tick_ms` | 1000 | Real milliseconds between patrol checks. |
-| `snow_reads_per_tick` | 1 | Snow readings per check; each costs several file operations, so more than one in a check can cause a stutter. |
+| `snow_ms_per_tick` | 4 | Milliseconds of each check spent reading snow (twice that for two minutes after F10). A frame at 60 fps is 16.7 ms. |
+| `snow_points_per_tick` | 4096 | Most snow points read in one check, however fast the PC is. |
 | `runs_per_tick` | 3 | Runs read in full per check. Bigger resorts are read in turns so a check stays short: after loading, runs appear over the first few checks, and a run you close by hand is noticed within one turn (about the number of runs divided by this, in seconds). |
 
 ## Not tested in the game yet

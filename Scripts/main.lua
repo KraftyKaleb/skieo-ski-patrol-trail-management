@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.4.1'
+local VERSION = '0.4.2'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -296,10 +296,15 @@ end
 
 local function advance_sampling(refresh)
     if not Patrol.cfg.thin_cover then Patrol.sampling = nil; return end
+    -- Snow is read until snow_ms_per_tick of this check is used (twice that for two minutes after F10), so a fast
+    -- PC reads more each check and a slow one less, and a check never takes long enough to be felt.
+    -- snow_points_per_tick is only an upper limit. os.clock is wall time on Windows.
     local budget = Patrol.cfg.snow_points_per_tick
-    -- After F10 every run is read: a quick look first (deep runs are finished there), in bigger pieces.
-    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget = math.max(budget, 1024) end
-    while budget > 0 do
+    local budget_ms = Patrol.cfg.snow_ms_per_tick
+    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget_ms = budget_ms * 2 end
+    local started = os.clock()
+    local function used_ms() return (os.clock() - started) * 1000 end
+    while budget > 0 and used_ms() < budget_ms do
         local s = Patrol.sampling
         if s and (Patrol.runs[s.key] ~= s.run or s.run.signature ~= s.signature) then s = nil; Patrol.sampling = nil end
         if not s then
@@ -323,17 +328,19 @@ local function advance_sampling(refresh)
         if not run.order then plan_reading(run) end
         local total = #run.order
         local limit = (s.full or s.pos > run.coarse_n) and total or run.coarse_n
-        local n = math.min(budget, limit - s.pos + 1, Native.snow_batch())
+        -- As many points as should fit in the time left, from what a point has cost so far.
+        local fit = math.max(16, math.floor((budget_ms - used_ms()) / (Patrol.snow_point_ms or 0.1)))
+        local n = math.min(budget, fit, limit - s.pos + 1, Native.snow_batch())
+        local chunk_started = os.clock()
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
         -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).
-        -- Asking the game is a function call per point, so the first reading of a big batch stops asking after
-        -- a few milliseconds and leaves the rest of the batch for the next check.
+        -- Asking the game is a function call per point, so the first reading of a big batch stops asking when the
+        -- check's time is used and leaves the rest of the batch for the next check.
         local inside = {}
-        local asked_from = os.clock()
         for i, p in ipairs(slice) do
             if p.inside == nil then
-                if i > 1 and os.clock() - asked_from > 0.003 then
+                if i > 1 and used_ms() >= budget_ms then
                     for j = #slice, i, -1 do slice[j] = nil end
                     n = i - 1
                     break
@@ -354,6 +361,10 @@ local function advance_sampling(refresh)
             for i = 1, n do rows[i] = false end
         end
         budget = budget - n
+        if n > 0 then
+            local cost = (os.clock() - chunk_started) * 1000 / n
+            Patrol.snow_point_ms = math.max(0.002, (Patrol.snow_point_ms or cost) * 0.7 + cost * 0.3)
+        end
         if not rows then
             run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick + refresh
             Patrol.sampling = nil

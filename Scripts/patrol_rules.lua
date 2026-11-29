@@ -14,9 +14,11 @@ Rules.DEFAULTS = {
     runs_per_tick = 2,
     -- The heavy work is spread over this many checks: reading runs in one, snow in the next, then a rest.
     spread = 3,
-    -- Snow points read per check. A call to the reader costs a few file operations whatever its size, so
-    -- points are read in big batches (a run has up to 640 points; after F10 up to 1024 a check).
-    snow_points_per_tick = 256,
+    -- Snow is read until this many milliseconds of a check are used (8 for two minutes after F10). A frame at
+    -- 60 fps is 16.7 ms. Points go to the reader in big batches, because each call costs a few file operations.
+    snow_ms_per_tick = 4,
+    -- At most this many snow points a check, however fast the PC is.
+    snow_points_per_tick = 4096,
     -- A cross-section of the run is read every this many metres (more apart on long runs, see snow_stations).
     snow_sample_spacing_m = 10,
     -- Snow is read at up to this many cross-sections along a run.
@@ -121,6 +123,7 @@ function Rules.config(user, warn)
     cfg.tick_ms = math.max(250, math.min(60000, cfg.tick_ms))
     cfg.runs_per_tick = math.max(1, math.floor(cfg.runs_per_tick))
     cfg.snow_points_per_tick = math.max(1, math.floor(cfg.snow_points_per_tick))
+    cfg.snow_ms_per_tick = math.max(0.5, math.min(12, cfg.snow_ms_per_tick))
     cfg.spread = math.max(1, math.floor(cfg.spread))
     cfg.snow_sample_spacing_m = math.max(5, cfg.snow_sample_spacing_m)
     cfg.snow_stations = math.max(4, math.min(256, math.floor(cfg.snow_stations)))
