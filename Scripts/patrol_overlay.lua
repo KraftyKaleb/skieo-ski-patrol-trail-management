@@ -182,7 +182,7 @@ function Overlay.install(patrol)
     if type(LoopInGameThreadAfterFrames) ~= 'function' then return end
     LoopInGameThreadAfterFrames(3, function()
         local ok, failure = pcall(step)
-        if not ok then S = {}; Patrol.log('snow dots: ' .. tostring(failure) .. ' (at ' .. stage .. ')') end
+        if not ok then Overlay.forget(); Patrol.log('snow dots: ' .. tostring(failure) .. ' (at ' .. stage .. ')') end
     end)
 end
 
