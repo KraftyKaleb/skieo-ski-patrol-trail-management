@@ -147,6 +147,7 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `trail_panel` | `true` | Show the Ski patrol section in the trail panel. Set `false` (and restart the game) if it causes any trouble. |
 | `tick_ms` | 1000 | Real milliseconds between patrol checks. |
 | `snow_ms_per_tick` | 4 | Milliseconds of each check spent reading snow (twice that for two minutes after F10). A frame at 60 fps is 16.7 ms. |
+| `snow_ms_per_frame` | 1.5 | With the C++ reader, snow is also read every other frame between checks for this many milliseconds (twice that after F10), so a big resort is read in seconds. 0 reads only in checks. |
 | `snow_points_per_tick` | 4096 | Most snow points read in one check, however fast the PC is. |
 | `runs_per_tick` | 3 | Runs read in full per check. Bigger resorts are read in turns so a check stays short: after loading, runs appear over the first few checks, and a run you close by hand is noticed within one turn (about the number of runs divided by this, in seconds). |
 

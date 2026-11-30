@@ -21,6 +21,9 @@ return {
     -- false: read only the first segment of each run (if reading the others ever causes trouble).
     -- read_all_segments = true,
 
+    -- Snow reading between checks with the C++ reader (ms every other frame, 0 = only in checks).
+    -- snow_ms_per_frame = 1.5,
+
     -- grooming = true,
     -- cold_close_c = -30,
 

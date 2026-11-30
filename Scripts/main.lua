@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.5.2'
+local VERSION = '0.5.3'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -301,13 +301,13 @@ local function stations_so_far(s, upto)
     return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100)
 end
 
-local function advance_sampling(refresh)
+local function advance_sampling(refresh, frame_ms)
     if not Patrol.cfg.thin_cover then Patrol.sampling = nil; return end
     -- Snow is read until snow_ms_per_tick of this check is used (twice that for two minutes after F10), so a fast
     -- PC reads more each check and a slow one less, and a check never takes long enough to be felt.
     -- snow_points_per_tick is only an upper limit. os.clock is wall time on Windows.
     local budget = Patrol.cfg.snow_points_per_tick
-    local budget_ms = Patrol.cfg.snow_ms_per_tick
+    local budget_ms = frame_ms or Patrol.cfg.snow_ms_per_tick
     if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget_ms = budget_ms * 2 end
     local started = os.clock()
     local function used_ms() return (os.clock() - started) * 1000 end
@@ -339,6 +339,7 @@ local function advance_sampling(refresh)
         -- so batches are never made smaller to fit the time left (that only adds calls); the loop stops once the
         -- time is used. The C++ reader (PatrolCore) has no per-call cost to speak of and takes the whole run at once.
         local most = Native.snow_reader() == 'core' and Native.snow_batch() or math.min(Native.snow_batch(), 512)
+        if frame_ms then most = math.min(most, 256) end      -- between checks: small pieces, so no frame is felt
         local n = math.min(budget, limit - s.pos + 1, most)
         local slice = {}
         for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
@@ -738,6 +739,29 @@ local function guarded_step()
     end
 end
 Patrol.guarded_step = guarded_step
+
+-- Between checks: with the C++ reader a run costs about a millisecond to read, so the once-a-second check was
+-- what made a full pass over a big resort take minutes. Snow is also read every other frame, for
+-- snow_ms_per_frame, which is too little to be felt. The PatrolSnow.dll fallback goes through files, so it stays
+-- with the checks.
+local frame_errors = 0
+local function sample_between_checks()
+    local ms = Patrol.cfg and Patrol.cfg.snow_ms_per_frame or 0
+    if ms <= 0 or not (Patrol.enabled and Patrol.clock and Patrol.runs and next(Patrol.runs)) then return end
+    if Native.snow_reader() ~= 'core' then return end
+    if Native.world_key() ~= Patrol.world then return end           -- the resort changed: wait for the next check
+    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then ms = ms * 2 end
+    local refresh = math.max(1, math.floor(Patrol.cfg.cover_refresh_seconds * 1000 / Patrol.cfg.tick_ms + 0.5))
+    local ok, failure = pcall(advance_sampling, refresh, ms)
+    if not ok and frame_errors < 5 then
+        frame_errors = frame_errors + 1
+        log('error (snow between checks): ' .. tostring(failure))
+    end
+end
+Patrol.sample_between_checks = sample_between_checks
+if type(LoopInGameThreadAfterFrames) == 'function' then
+    pcall(LoopInGameThreadAfterFrames, 2, sample_between_checks)
+end
 
 -- The Mods menu can switch the mod off and on without a restart, and the loader
 -- reports managed key presses as requests; both only set flags for the next step.

@@ -523,6 +523,13 @@ do
     assert(calls > 0 and biggest > 0, 'the C++ reader was used')
     assert(logged('Snow reader: PatrolCore') and logged('available %(PatrolCore 0.1.2: ok%)'), 'report names the C++ reader')
     assert(logged('"Low Traverse": .* cover 120 cm'), 'cover read through the C++ reader')
+    -- Between checks the C++ reader also reads every other frame.
+    for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+    Patrol.sampling = nil
+    local before = calls
+    frames(10)
+    assert(calls > before, 'snow is read between checks with the C++ reader')
+    assert(not logged('error %(snow between checks%)'), 'no errors between checks')
     -- An unsupported build, as the C++ reader sees it.
     PatrolCoreInfo = function() return 'PatrolCore 0.1.2', 'unsupported: this game build\'s snow cache layout is not recognised' end
     logs = {}

@@ -17,6 +17,9 @@ Rules.DEFAULTS = {
     -- Snow is read until this many milliseconds of a check are used (8 for two minutes after F10). A frame at
     -- 60 fps is 16.7 ms. Points go to the reader in big batches, because each call costs a few file operations.
     snow_ms_per_tick = 4,
+    -- With the C++ reader (PatrolCore) snow is also read between checks, every other frame, for this many
+    -- milliseconds (twice that for two minutes after F10). 0 turns that off.
+    snow_ms_per_frame = 1.5,
     -- At most this many snow points a check, however fast the PC is.
     snow_points_per_tick = 4096,
     -- A cross-section of the run is read every this many metres (more apart on long runs, see snow_stations).
@@ -124,6 +127,7 @@ function Rules.config(user, warn)
     cfg.runs_per_tick = math.max(1, math.floor(cfg.runs_per_tick))
     cfg.snow_points_per_tick = math.max(1, math.floor(cfg.snow_points_per_tick))
     cfg.snow_ms_per_tick = math.max(0.5, math.min(12, cfg.snow_ms_per_tick))
+    cfg.snow_ms_per_frame = math.max(0, math.min(6, tonumber(cfg.snow_ms_per_frame) or 0))
     cfg.spread = math.max(1, math.floor(cfg.spread))
     cfg.snow_sample_spacing_m = math.max(5, cfg.snow_sample_spacing_m)
     cfg.snow_stations = math.max(4, math.min(256, math.floor(cfg.snow_stations)))
