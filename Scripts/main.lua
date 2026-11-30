@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.5.1'
+local VERSION = '0.5.2'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -81,17 +81,20 @@ end
 
 local function prepare(run, trail)
     local sig = signature(trail)
-    if run.signature ~= sig then
-        run.signature = sig
+    if run.signature ~= sig or not (run.profile and run.samples and run.top) then
+        -- Everything is worked out first and stored at the end, so a failure part way (an error inside a check)
+        -- leaves the run to be prepared again next time instead of half prepared for good.
         local line = Rules.polyline(trail.curves, 500)
-        run.profile = Rules.profile(line, Patrol.cfg.pitch_window_m)
-        run.samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
+        local profile = Rules.profile(line, Patrol.cfg.pitch_window_m)
+        local samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
             {lanes = Patrol.cfg.snow_lane_points, edge_cm = Patrol.cfg.snow_edge_offset_m * 100})
+        local top = line[1]
+        for _, p in ipairs(line) do if p.z > top.z then top = p end end
+        run.profile, run.samples, run.top = profile, samples, top
         run.order = nil
         run.snow_map = nil
-        run.top = line[1]
-        for _, p in ipairs(line) do if p.z > run.top.z then run.top = p end end
         run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick
+        run.signature = sig
     end
     run.trail = trail
     trail.pitch_deg = run.profile.pitch_deg
@@ -560,7 +563,7 @@ function Patrol.step()
             end
         end
         if trail.fresh or not run.profile then prepare(run, trail) else run.trail = trail; trail.pitch_deg = run.profile.pitch_deg end
-        if not summit or run.top.z > summit.z then summit = run.top end
+        if run.top and (not summit or run.top.z > summit.z) then summit = run.top end
     end
     for k, run in pairs(Patrol.runs) do
         if not seen[k] then

@@ -47,7 +47,11 @@ end
 
 -- A fixed pool of dots is built before the widget goes on the screen; afterwards dots are only moved, coloured,
 -- shown and hidden, never added (adding children to a widget that is already on the screen crashed the game).
-local POOL = 150
+-- Every dot on the screen costs two calls into the game per step (where is it, move it), so the pool is kept small
+-- and a step stops projecting once it has used STEP_MS; dots not reached keep their last place for a step.
+local POOL = 80
+local SCAN = 16
+local STEP_MS = 1.5
 
 -- stations: {id, x, y, z, total}; collect() gives the current list again (called every few seconds).
 -- Returns the number of stations and a note.
@@ -134,20 +138,35 @@ local function step()
         if ok and x and y and x >= 0 and y >= 0 and x <= W and y <= H then return x, y end
         return nil
     end
+    local started = os.clock()
+    local function over() return (os.clock() - started) * 1000 >= STEP_MS end
     local nowshown, seen = {}, {}
-    for _, st in ipairs(S.visible or {}) do
-        local x, y = project(st)
-        if x then st.sx, st.sy = x, y; nowshown[#nowshown + 1] = st; seen[st.id] = true end
+    local previous = S.visible or {}
+    -- The dots projected first take turns, so a step that runs out of time still moves all of them over a few
+    -- steps; the list keeps its order, so each station stays on the same dot.
+    local first, keep = S.first or 1, {}
+    for j = 1, #previous do
+        local k = (first + j - 2) % #previous + 1
+        local st = previous[k]
+        if over() then keep[k] = true
+        else
+            local x, y = project(st)
+            if x then st.sx, st.sy = x, y; keep[k] = true end
+        end
     end
+    for k, st in ipairs(previous) do
+        if keep[k] then nowshown[#nowshown + 1] = st; seen[st.id] = true end
+    end
+    S.first = first + 7
     local list, cursor = S.stations, S.cursor or 1
     local n = #list
-    local scan = math.min(n, 60)
+    local scan = over() and 0 or math.min(n, SCAN)
     local dbg = {proj = #nowshown + scan, shown = 0, listed = n}
     for _ = 1, scan do
         if cursor > n then cursor = 1 end
         local st = list[cursor]
         cursor = cursor + 1
-        if st and not seen[st.id] and #nowshown < POOL then
+        if st and not seen[st.id] and #nowshown < POOL and not over() then
             local x, y = project(st)
             if x then st.sx, st.sy = x, y; nowshown[#nowshown + 1] = st; seen[st.id] = true end
         end
@@ -165,7 +184,10 @@ local function step()
                     d.total, d.id = st.total, st.id
                     d.button:SetBackgroundColor(color_of(st, S.cfg))
                 end
-                d.slot:SetPosition({X = st.sx - 7, Y = st.sy - 7})
+                if d.id ~= d.placed or math.abs((d.px or -99) - st.sx) >= 1 or math.abs((d.py or -99) - st.sy) >= 1 then
+                    d.slot:SetPosition({X = st.sx - 7, Y = st.sy - 7})
+                    d.px, d.py, d.placed = st.sx, st.sy, st.id
+                end
                 if not d.on then d.button:SetVisibility(3); d.on = true end
             end)
             if not ok then Overlay.hide(); return end
