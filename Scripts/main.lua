@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.5.3'
+local VERSION = '0.5.4'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -391,6 +391,7 @@ local function advance_sampling(refresh, frame_ms)
                     log(string.format('Snow read: %s done after %d of %d points, cover %s (tick %d)', name_of(run), s.pos - 1, total, tostring(cover), Patrol.tick))
                 end
                 run.cover, run.snow = cover, snow
+                run.decide_now = true        -- decided at the next check, not when the run's turn to be read comes
                 run.next_cover = Patrol.tick + refresh * ((deep and s.pos <= total) and 3 or 1)
                 Patrol.sampling = nil
             else
@@ -593,11 +594,27 @@ function Patrol.step()
 
     if spread == 1 then advance_sampling(refresh) end
     local index = 0
+    local switches              -- the switches of runs decided out of turn, read in one pass when first needed
     for _, trail in ipairs(trails) do
         index = index + 1
         local k = Store.key(trail)
         local run = Patrol.runs[k]
-        if batch and not trail.fresh then goto next_run end
+        if batch and not trail.fresh then
+            -- Big resorts read a few runs per check in turns, which took over a minute to come round on a 53-run
+            -- resort. A run whose snow was just read is decided now, with its switch read right now.
+            if not run.decide_now then goto next_run end
+            if not switches then
+                local ids = {}
+                for _, t in ipairs(trails) do
+                    local r = Patrol.runs[Store.key(t)]
+                    if r and r.decide_now and not t.fresh then ids[#ids + 1] = t.id end
+                end
+                switches = Native.disabled_many(ids)
+            end
+            if switches[trail.id] == nil then goto next_run end
+            trail.disabled = switches[trail.id]
+        end
+        run.decide_now = nil
         if not Patrol.cfg.thin_cover then run.cover, run.snow = nil, nil end
         local _, temperature = Native.weather(run.top.x, run.top.y, run.top.z)
         run.temperature = temperature or summit_temperature

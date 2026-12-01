@@ -212,6 +212,24 @@ end
 
 -- The game's open/closed switch of one trail, read right now (nil if it can't be read). Only that one field of
 -- the trail is touched.
+-- The same for several trails at once (one pass over the list): {[id] = true/false} for the ones it could read.
+function Native.disabled_many(ids)
+    local wanted, result = {}, {}
+    for _, id in ipairs(ids) do wanted[id] = true end
+    local map = next(wanted) and subsystem('TrailMapSubsystem')
+    if not map then return result end
+    pcall(function()
+        map.RegisteredTrails:ForEach(function(key, value)
+            local id = tonumber(unwrap(key))
+            if id and wanted[id] then
+                local info = unwrap(value)
+                pcall(function() result[id] = info.bManuallyDisabled and true or false end)
+            end
+        end)
+    end)
+    return result
+end
+
 function Native.disabled_now(id)
     local map = subsystem('TrailMapSubsystem')
     if not map then return nil end

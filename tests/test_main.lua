@@ -530,6 +530,19 @@ do
     frames(10)
     assert(calls > before, 'snow is read between checks with the C++ reader')
     assert(not logged('error %(snow between checks%)'), 'no errors between checks')
+    -- A big resort reads a few runs per check in turns; a run whose snow was just read is decided at once anyway.
+    Patrol.cfg.runs_per_tick = 1
+    pump(2, 0.01)
+    assert(not closed(5), 'Low Traverse open before the snow thins')
+    local deep = snow_depth
+    snow_depth = function(x, y) return y >= 39000 and 5 or 120 end
+    for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+    Patrol.sampling = nil
+    frames(10)
+    pump(1, 0.01)
+    assert(closed(5), 'closed at the first check after its snow was read, not when its turn came')
+    snow_depth = deep
+    trails[5].bManuallyDisabled = false
     -- An unsupported build, as the C++ reader sees it.
     PatrolCoreInfo = function() return 'PatrolCore 0.1.2', 'unsupported: this game build\'s snow cache layout is not recognised' end
     logs = {}
