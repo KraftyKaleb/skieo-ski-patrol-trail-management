@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.5.4'
+local VERSION = '0.5.5'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -393,6 +393,9 @@ local function advance_sampling(refresh, frame_ms)
                 run.cover, run.snow = cover, snow
                 run.decide_now = true        -- decided at the next check, not when the run's turn to be read comes
                 run.next_cover = Patrol.tick + refresh * ((deep and s.pos <= total) and 3 or 1)
+                -- Too little of the run could be read: the game streams snow tiles in after a resort loads, so the
+                -- first reading can come back empty. Try again in a few seconds instead of a full refresh later.
+                if not snow then run.next_cover = Patrol.tick + math.min(refresh, math.max(1, math.ceil(5000 / Patrol.cfg.tick_ms))) end
                 Patrol.sampling = nil
             else
                 s.refining = true            -- thin or unclear: read the rest of the run

@@ -530,6 +530,25 @@ do
     frames(10)
     assert(calls > before, 'snow is read between checks with the C++ reader')
     assert(not logged('error %(snow between checks%)'), 'no errors between checks')
+    -- Right after a resort loads the game may not have the snow tiles yet: an empty reading is retried within
+    -- seconds, not after the full refresh.
+    local ready = true
+    local real = PatrolCoreSnow
+    PatrolCoreSnow = function(owner, cls, count, points)
+        if ready then return real(owner, cls, count, points) end
+        return string.rep(string.pack('<ffff', 0, 0, 0, 0), count), 'ok'
+    end
+    Patrol.cfg.cover_refresh_seconds = 600
+    ready = false
+    for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+    Patrol.sampling = nil
+    frames(20)
+    assert(Patrol.runs['5@0,400'].cover == nil, 'nothing known while the tiles are missing')
+    ready = true
+    pump(6, 0.01); frames(20)
+    assert(Patrol.runs['5@0,400'].cover, 'read again within seconds once the tiles are there')
+    PatrolCoreSnow = real
+    Patrol.cfg.cover_refresh_seconds = 15
     -- A big resort reads a few runs per check in turns; a run whose snow was just read is decided at once anyway.
     Patrol.cfg.runs_per_tick = 1
     pump(2, 0.01)
