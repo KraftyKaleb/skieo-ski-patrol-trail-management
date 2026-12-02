@@ -20,8 +20,29 @@ local function unwrap(value)
     return value
 end
 
+-- The running world, read from GEngine.GameViewport.World: two property reads on objects that live as long as
+-- the game. UEHelpers.GetWorld (the fallback) runs FindAllOf('PlayerController') and calls functions on each
+-- controller every second, which during a load can reach a controller of the world being torn down.
+local engine
+local function viewport_world()
+    if type(FindFirstOf) ~= 'function' then return false end
+    local ok, w = pcall(function()
+        if not valid(engine) then engine = FindFirstOf('Engine') end
+        if not valid(engine) then return false end
+        local viewport = engine.GameViewport
+        if not valid(viewport) then return false end
+        local current = viewport.World
+        if valid(current) then return current end
+        return nil
+    end)
+    if not ok then return false end
+    return w
+end
+
 local world_helper
 local function world()
+    local w = viewport_world()
+    if w ~= false then return w end
     if world_helper == nil then
         local ok, helpers = pcall(require, 'UEHelpers')
         world_helper = ok and helpers or false

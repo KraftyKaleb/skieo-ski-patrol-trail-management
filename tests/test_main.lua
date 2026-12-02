@@ -208,7 +208,7 @@ local function closed(id) return trails[id].bManuallyDisabled end
 -- check, so a big resort never stutters. This scenario is about decisions, so it does everything every check.
 do
     local f = assert(io.open(SCRIPTS .. 'config.lua', 'w'))
-    f:write('return {spread = 1, runs_per_tick = 100, snow_points_per_tick = 10000, snow_ms_per_tick = 12, cover_refresh_seconds = 15}\n')
+    f:write('return {spread = 1, runs_per_tick = 100, snow_points_per_tick = 10000, snow_ms_per_tick = 12, cover_refresh_seconds = 15, settle_seconds = 0}\n')
     f:close()
 end
 local function start()
@@ -596,6 +596,33 @@ Patrol = start()
 pump(1, 0.1)
 keys.F9(); pump(1, 0.1)
 assert(logged('Snow cover readings: unavailable'), 'graceful without sampler')
+
+-- A resort that has just loaded is left alone for settle_seconds: no clock, so the panel, dots and snow reader stay
+-- idle too. The world comes from GEngine.GameViewport.World when the engine is there; UEHelpers is not asked.
+do
+    local engine = {IsValid = function() return true end,
+        GameViewport = {IsValid = function() return true end, World = world}}
+    local found = 0
+    FindFirstOf = function(name) assert(name == 'Engine'); found = found + 1; return engine end
+    package.preload.UEHelpers = function() error('UEHelpers asked although the engine is there') end
+    package.loaded.UEHelpers = nil
+    world.GetAddress = function() return 0x1001 end      -- the "new" resort
+    Patrol.cfg.settle_seconds = 5
+    pump(1, 0.1)
+    assert(Patrol.world == 0x1001 and Patrol.clock == nil, 'settling after a new resort')
+    pump(3, 0.1)
+    assert(Patrol.clock == nil, 'still settling')
+    pump(2, 0.1)
+    assert(Patrol.clock ~= nil, 'running again after settle_seconds')
+    assert(found == 1, 'GEngine is looked up once: ' .. found)
+    engine.GameViewport.World = nil                     -- loading: the viewport has no world
+    pump(1, 0.1)
+    assert(Patrol.clock == nil, 'no world while loading')
+    engine.GameViewport.World = world
+    FindFirstOf = nil
+    package.preload.UEHelpers = function() return {GetWorld = function() return world end} end
+    package.loaded.UEHelpers = nil
+end
 
 -- Main menu: no world, nothing happens and nothing fails.
 world.GetAddress = function() return nil end

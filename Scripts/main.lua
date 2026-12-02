@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.5.5'
+local VERSION = '0.5.6'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -513,7 +513,18 @@ function Patrol.step()
 
     local key = Native.world_key()
     if not key then Patrol.clock = nil; if flags.report then Patrol.report() end; return end
-    if key ~= Patrol.world then Patrol.world = key; world_changed() end
+    if key ~= Patrol.world then
+        Patrol.world = key
+        world_changed()
+        -- A resort that has just loaded is still being set up, and the engine collects the old world's garbage
+        -- right after: touch nothing of it (and keep the panel, dots and snow reader idle) for a few seconds.
+        Patrol.settle_until = Patrol.tick + math.max(0, math.ceil((Patrol.cfg.settle_seconds or 5) * 1000 / Patrol.cfg.tick_ms))
+    end
+    if Patrol.settle_until and Patrol.tick < Patrol.settle_until then
+        Patrol.clock = nil
+        if flags.report then Patrol.report() end
+        return
+    end
 
     local clock = Native.clock()
     -- The heavy work is spread over `spread` checks: runs are read in the first, snow in the second.
