@@ -110,12 +110,13 @@ local function straight(x0, z0, length, drop, y)
     return curves
 end
 local function wrap(value) return {get = function() return value end} end
--- AdditionalCurves crashes UE4SS 4.0 on CL8198 (null element property) the
--- moment anything iterates or indexes it, so any access here fails the test.
+-- AdditionalCurves crashed UE4SS 4.0 on CL8198 when iterated with ForEach, so the patrol only reads it by
+-- length and index; ForEach (or get) fails the test.
 local touched_additional = false
 local function array(items)
-    local function touch() touched_additional = true; error('AdditionalCurves must not be read') end
-    return {ForEach = touch, get = touch, __items = items}
+    local function touch() touched_additional = true; error('AdditionalCurves must not be iterated') end
+    return setmetatable({ForEach = touch, get = touch}, {__len = function() return #items end,
+        __index = function(_, i) return items[i] end})
 end
 local trails = {}
 local function add_trail(id, name, curves, extra)
@@ -151,7 +152,7 @@ local subsystems = {TimeSubsystem = time, WeatherSubsystem = weather, GroomingSu
 FindAllOf = function(name) return subsystems[name] and {subsystems[name]} or nil end
 
 -- The mod's own snow reader (Native/PatrolSnow.dll): reads the SKSN v2 job, writes results and a status line.
-local function snow_depth(x, y) return y >= 40000 and 15 or 120 end
+local function snow_depth(x, y) return y >= 39000 and 15 or 120 end   -- Low Traverse (y = 400 m, 20 m wide) is thin
 local jobs = 0
 package.loadlib = function(path, symbol)
     assert(path == MODS_DIR .. 'ski-patrol-trail-management/Native/PatrolSnow.dll', 'snow DLL path: ' .. path)
@@ -161,8 +162,8 @@ package.loadlib = function(path, symbol)
         local f = assert(io.open(NATIVE_STATE .. '.job', 'rb'))
         local bytes = f:read('a'); f:close()
         local magic, version, owner, cls, count, reserved, offset = string.unpack('<c4I4I8I8I4I4', bytes)
-        assert(magic == 'SKSN' and version == 2 and owner == snow_cache:GetAddress() and cls == 0x9000)
-        assert(count >= 1 and count <= 64 and reserved == 0 and #bytes == 32 + count * 16, 'job size')
+        assert(magic == 'SKSN' and version == 3 and owner == snow_cache:GetAddress() and cls == 0x9000)
+        assert(count >= 1 and count <= 1024 and reserved == 0 and #bytes == 32 + count * 16, 'job size')
         local out = {}
         for _ = 1, count do
             local x, y
@@ -196,13 +197,20 @@ RegisterConsoleCommandHandler = function(name, fn) commands[name] = fn end
 local function pump(n, hours)
     for _ = 1, n or 1 do
         local item = table.remove(queue, 1)
-        assert(item and item.ms == 2000, 'patrol loop scheduled every 2 s')
+        assert(item and item.ms == 1000, 'patrol loop scheduled every second')
         game.hours = game.hours + (hours or 0)
         item.fn()
         assert(#queue == 1, 'exactly one pending tick')
     end
 end
 local function closed(id) return trails[id].bManuallyDisabled end
+-- Since 0.3 the patrol spreads its work over several checks and reads only a few runs and snow points per
+-- check, so a big resort never stutters. This scenario is about decisions, so it does everything every check.
+do
+    local f = assert(io.open(SCRIPTS .. 'config.lua', 'w'))
+    f:write('return {spread = 1, runs_per_tick = 100, snow_points_per_tick = 10000, snow_ms_per_tick = 12, cover_refresh_seconds = 15, settle_seconds = 0}\n')
+    f:close()
+end
 local function start()
     queue, frame_loops = {}, {}
     for _, name in ipairs({'patrol_rules', 'patrol_native', 'patrol_store', 'patrol_panel'}) do package.loaded[name] = nil end
@@ -237,7 +245,7 @@ do
     f:close()
 end
 local Patrol = start()
-assert(logged('%[Ski Patrol%] 0%.1%.0 loaded'), 'startup message')
+assert(logged('%[Ski Patrol%] [%d.]+ loaded'), 'startup message')
 assert(keys.F9 and keys['F9+CONTROL'] and commands.skipatrol, 'hotkeys and console command')
 assert(shared['SkiEOMods.enabled.ski-patrol-trail-management'] == true, 'live flag published under the folder name')
 
@@ -245,8 +253,9 @@ assert(shared['SkiEOMods.enabled.ski-patrol-trail-management'] == true, 'live fl
 pump(1)
 assert(closed(5) and not closed(1) and not closed(2) and not closed(3), 'thin cover closes Low Traverse')
 assert(not closed(6) and Patrol.runs['6@0,500'] and not Patrol.runs['6@0,500'].mem.owned, 'a run with no switches on is never closed')
-assert(logged('"Low Traverse" closed: thin snow cover %(15 cm%)'), 'closure logged')
+assert(logged('"Low Traverse" closed: thin snow from 0 m to [%d]+ m down the run %(15 cm at the thinnest%)'), 'closure logged')
 assert(jobs >= 5, 'snow sampled through the loader DLL')
+assert(#Patrol.runs['1@0,0'].trail.curves == 4, 'every segment read')
 local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
 
@@ -317,8 +326,10 @@ edit_tab:AddChildToVerticalBox(widget('HorizontalBox'))
 local name_label = widget('TextBlock', {text = 'Summit Couloir'})
 local panel = widget('TrailEditWidget', {WidgetTree = widget('WidgetTree'), EditTabContent = edit_tab,
     OpenClosedToggleLabel = switch_label, TrailNameLabel = name_label})
-assert(new_object['/Script/SkiResortSimulator.TrailEditWidget'], 'waits for the trail panel')
-new_object['/Script/SkiResortSimulator.TrailEditWidget'](panel)
+-- The patrol looks for the open panel itself (FindAllOf, on the game thread).
+panel.GetAddress = function() return 0x7000 end
+panel.GetWorld = function() return world end
+subsystems.TrailEditWidget = panel
 frames(30)
 local section = edit_tab.children[2]
 assert(section and section.kind == 'VerticalBox' and section.children[1].text == 'Ski patrol', 'section under the switch')
@@ -390,7 +401,7 @@ assert(Patrol.game_closure('Closed by you') == nil and Patrol.game_closure('Open
 assert(Patrol.game_closure('[Closed: No Snow] ') and Patrol.game_closure('Closed: something new'):find('something new'))
 -- A run never configured shows every switch off; clicking turns one on.
 name_label.text = 'Fresh Run'
-frames(1)
+frames(5)        -- the switches wait a few frames after the panel changes run
 assert(toggle(3).content.text == 'Thin snow: off' and note.text:find('not set to close'), 'default off: ' .. note.text)
 click_toggle(3)
 assert(toggle(3).content.text == 'Thin snow: on')
@@ -433,7 +444,7 @@ assert(closed(4), 'but not yours')
 logs = {}
 keys.F9()
 pump(1, 0.1)
-assert(logged('Report %(version 0%.1%.0%) %(patrol paused%)'), 'report header')
+assert(logged('Report %(version [%d.]+%) %(patrol paused%)'), 'report header')
 assert(logged('"Closed By Me": .* closed by you'), 'report lists player closure')
 assert(logged('Snow cover readings: available'), 'report shows sampler')
 local out = {}
@@ -487,6 +498,81 @@ assert(Patrol.fmt.imperial == false, 'automatic without en-US culture is metric'
 subsystems.SkiResortGameUserSettings = nil
 assert(Patrol.cfg.units == 'auto')
 
+-- The C++ mod (PatrolCore, dlls/main.dll) adds PatrolCoreSnow before main.lua runs: then no files are used and a
+-- whole run goes in one call.
+do
+    local calls, biggest = 0, 0
+    PatrolCoreInfo = function() return 'PatrolCore 0.1.2', 'ok' end
+    PatrolCoreSnow = function(owner, cls, count, points)
+        assert(owner == snow_cache:GetAddress() and cls == 0x9000, 'cache and class addresses')
+        assert(type(points) == 'string' and #points == count * 16 and count > 0, 'packed points and their count')
+        calls, biggest = calls + 1, math.max(biggest, #points // 16)
+        local out = {}
+        for i = 1, #points // 16 do
+            local x, y = string.unpack('<dd', points, 1 + (i - 1) * 16)
+            out[i] = string.pack('<ffff', 1, snow_depth(x, y) - 10, 10, 260)
+        end
+        return table.concat(out), 'ok'
+    end
+    local jobs_before = jobs
+    logs = {}
+    Patrol = start()
+    pump(3, 0.1)
+    keys.F9(); pump(1, 0.1)
+    assert(jobs == jobs_before, 'no file jobs with the C++ reader')
+    assert(calls > 0 and biggest > 0, 'the C++ reader was used')
+    assert(logged('Snow reader: PatrolCore') and logged('available %(PatrolCore 0.1.2: ok%)'), 'report names the C++ reader')
+    assert(logged('"Low Traverse": .* cover 120 cm'), 'cover read through the C++ reader')
+    -- Between checks the C++ reader also reads every other frame.
+    for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+    Patrol.sampling = nil
+    local before = calls
+    frames(10)
+    assert(calls > before, 'snow is read between checks with the C++ reader')
+    assert(not logged('error %(snow between checks%)'), 'no errors between checks')
+    -- Right after a resort loads the game may not have the snow tiles yet: an empty reading is retried within
+    -- seconds, not after the full refresh.
+    local ready = true
+    local real = PatrolCoreSnow
+    PatrolCoreSnow = function(owner, cls, count, points)
+        if ready then return real(owner, cls, count, points) end
+        return string.rep(string.pack('<ffff', 0, 0, 0, 0), count), 'ok'
+    end
+    Patrol.cfg.cover_refresh_seconds = 600
+    ready = false
+    for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+    Patrol.sampling = nil
+    frames(20)
+    assert(Patrol.runs['5@0,400'].cover == nil, 'nothing known while the tiles are missing')
+    ready = true
+    pump(6, 0.01); frames(20)
+    assert(Patrol.runs['5@0,400'].cover, 'read again within seconds once the tiles are there')
+    PatrolCoreSnow = real
+    Patrol.cfg.cover_refresh_seconds = 15
+    -- A big resort reads a few runs per check in turns; a run whose snow was just read is decided at once anyway.
+    Patrol.cfg.runs_per_tick = 1
+    pump(2, 0.01)
+    assert(not closed(5), 'Low Traverse open before the snow thins')
+    local deep = snow_depth
+    snow_depth = function(x, y) return y >= 39000 and 5 or 120 end
+    for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+    Patrol.sampling = nil
+    frames(10)
+    pump(1, 0.01)
+    assert(closed(5), 'closed at the first check after its snow was read, not when its turn came')
+    snow_depth = deep
+    trails[5].bManuallyDisabled = false
+    -- An unsupported build, as the C++ reader sees it.
+    PatrolCoreInfo = function() return 'PatrolCore 0.1.2', 'unsupported: this game build\'s snow cache layout is not recognised' end
+    logs = {}
+    Patrol = start()
+    pump(2, 0.1)
+    keys.F9(); pump(1, 0.1)
+    assert(logged('thin%-cover rule is off: the snow reader doesn\'t recognise this game build'), 'core unsupported explained')
+    assert(jobs == jobs_before, 'an unsupported C++ reader does not fall back to files')
+    PatrolCoreInfo, PatrolCoreSnow = nil, nil
+end
+
 -- A game build the reader doesn't recognise: it says so, and the patrol stops asking.
 local asked = 0
 package.loadlib = function()
@@ -511,10 +597,37 @@ pump(1, 0.1)
 keys.F9(); pump(1, 0.1)
 assert(logged('Snow cover readings: unavailable'), 'graceful without sampler')
 
+-- A resort that has just loaded is left alone for settle_seconds: no clock, so the panel, dots and snow reader stay
+-- idle too. The world comes from GEngine.GameViewport.World when the engine is there; UEHelpers is not asked.
+do
+    local engine = {IsValid = function() return true end,
+        GameViewport = {IsValid = function() return true end, World = world}}
+    local found = 0
+    FindFirstOf = function(name) assert(name == 'Engine'); found = found + 1; return engine end
+    package.preload.UEHelpers = function() error('UEHelpers asked although the engine is there') end
+    package.loaded.UEHelpers = nil
+    world.GetAddress = function() return 0x1001 end      -- the "new" resort
+    Patrol.cfg.settle_seconds = 5
+    pump(1, 0.1)
+    assert(Patrol.world == 0x1001 and Patrol.clock == nil, 'settling after a new resort')
+    pump(3, 0.1)
+    assert(Patrol.clock == nil, 'still settling')
+    pump(2, 0.1)
+    assert(Patrol.clock ~= nil, 'running again after settle_seconds')
+    assert(found == 1, 'GEngine is looked up once: ' .. found)
+    engine.GameViewport.World = nil                     -- loading: the viewport has no world
+    pump(1, 0.1)
+    assert(Patrol.clock == nil, 'no world while loading')
+    engine.GameViewport.World = world
+    FindFirstOf = nil
+    package.preload.UEHelpers = function() return {GetWorld = function() return world end} end
+    package.loaded.UEHelpers = nil
+end
+
 -- Main menu: no world, nothing happens and nothing fails.
 world.GetAddress = function() return nil end
 UEHELPERS_NONE = true
 package.loaded.UEHelpers = nil
 pump(1, 0.1)
 assert(not logged('error:'), 'no errors logged')
-assert(not touched_additional, 'AdditionalCurves was read (crashes the game on CL8198)')
+assert(not touched_additional, 'AdditionalCurves was iterated (crashed the game on CL8198)')

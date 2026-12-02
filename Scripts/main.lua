@@ -5,13 +5,14 @@
 -- touched, and a run you reopen is left alone for a while.
 --
 -- F9 or `skipatrol` in the UE4SS console: write a patrol report to the log.
+-- F10: write the snow map (where snow is read, what it found) and try to draw the points in the world.
 -- Ctrl+F9 or `skipatrol off` / `skipatrol on`: pause or resume the patrol.
 local Rules = require('patrol_rules')
 local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.1.0'
+local VERSION = '0.5.6'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -80,20 +81,36 @@ end
 
 local function prepare(run, trail)
     local sig = signature(trail)
-    if run.signature ~= sig then
-        run.signature = sig
+    if run.signature ~= sig or not (run.profile and run.samples and run.top) then
+        -- Everything is worked out first and stored at the end, so a failure part way (an error inside a check)
+        -- leaves the run to be prepared again next time instead of half prepared for good.
         local line = Rules.polyline(trail.curves, 500)
-        run.profile = Rules.profile(line, Patrol.cfg.pitch_window_m)
-        run.samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, 64)
-        run.top = line[1]
-        for _, p in ipairs(line) do if p.z > run.top.z then run.top = p end end
-        run.cover, run.next_cover = nil, Patrol.tick
+        local profile = Rules.profile(line, Patrol.cfg.pitch_window_m)
+        local samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
+            {lanes = Patrol.cfg.snow_lane_points, edge_cm = Patrol.cfg.snow_edge_offset_m * 100})
+        local top = line[1]
+        for _, p in ipairs(line) do if p.z > top.z then top = p end end
+        run.profile, run.samples, run.top = profile, samples, top
+        run.order = nil
+        run.snow_map = nil
+        run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick
+        run.signature = sig
     end
     run.trail = trail
     trail.pitch_deg = run.profile.pitch_deg
 end
 
 local function world_changed()
+    Native.forget_trails()
+    Patrol.order = nil
+    Patrol.sampling, Patrol.sample_after = nil, nil
+    Patrol.snow_all_until = nil
+    do
+        local ov_ok, ov = pcall(require, 'patrol_overlay')
+        if ov_ok then ov.forget() end
+    end
+    Patrol.timing = {count = 0, total = 0, max = 0, slow_logged = 0}
+    Native.snow_timing = {count = 0, total = 0, max = 0, dll_total = 0, dll_max = 0}
     Patrol.runs = {}
     Patrol.weather = Rules.new_weather()
     Patrol.events = {}
@@ -181,7 +198,7 @@ local function context(run, now, temperature, grooming)
     return {
         allowed = Patrol.settings[run.key] or {},
         cfg = Patrol.cfg, now = now, weather = Patrol.weather, danger = Patrol.danger,
-        cover = run.cover, temperature = temperature, enabled = Patrol.enabled,
+        cover = run.cover, snow = run.snow, temperature = temperature, enabled = Patrol.enabled,
         grooming_flag = grooming, units = Patrol.fmt,
     }
 end
@@ -194,6 +211,19 @@ function Patrol.report()
     if not Patrol.clock then
         add('  No resort is loaded.')
     else
+        local t = Patrol.timing
+        if t and t.count > 0 then
+            add(string.format('  Checks: %d, average %.2f ms, slowest %.2f ms, last %.2f ms of which reading runs %.2f ms (a frame at 60 fps is 16.7 ms)', t.count, t.total / t.count, t.max, t.last or 0, t.read or 0))
+        end
+        local snow = Native.snow_timing
+        if snow and snow.count > 0 then
+            add(string.format('  Snow readings: %d, average %.2f ms, slowest %.2f ms (the reader itself: average %.2f ms, slowest %.2f ms)',
+                snow.count, snow.total / snow.count, snow.max, snow.dll_total / snow.count, snow.dll_max))
+        end
+        if snow and (snow.corridor or 0) > 0 then
+            add(string.format('  Corridor checks: %d, average %.3f ms', snow.corridor, snow.corridor_ms / snow.corridor))
+        end
+        if Native.snow_reader() then add('  Snow reader: ' .. (Native.snow_reader() == 'core' and 'PatrolCore (C++ mod, in the game)' or 'PatrolSnow.dll (through files)')) end
         local names = {[0] = 'sun', 'clouds', 'precipitation', 'blizzard'}
         local fmt = Patrol.fmt or Rules.METRIC
         add(string.format('  Weather: %s, %s at the top. New snow (model): %s. Avalanche danger: %d (%s).',
@@ -234,10 +264,247 @@ function Patrol.report()
     return lines
 end
 
+-- Snow depth along the runs is read a few points per check, one run after another: reading the snow costs
+-- about 0.15 ms a point (and a lot more the very first time), so a whole run at once is a visible hitch.
+-- Snow is only read for runs where it matters: the ones whose "Thin snow" switch is on, and every run for two
+-- minutes after F10 (the snow map and the dots).
+local function wanted(key)
+    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then return true end
+    local set = Patrol.settings and Patrol.settings[key]
+    if set and set.thin_cover then return true end
+    return false
+end
+
+-- The order a run's points are read in: every fourth station first (a quick look at the whole run), the
+-- rest after. A run whose quick look is deep enough is finished there.
+local function plan_reading(run)
+    local last = 0
+    for _, p in ipairs(run.samples) do last = math.max(last, p.station) end
+    local order, rest = {}, {}
+    for i, p in ipairs(run.samples) do
+        if (p.station - 1) % 4 == 0 or p.station == last then order[#order + 1] = i else rest[#rest + 1] = i end
+    end
+    run.coarse_n = #order
+    for _, i in ipairs(rest) do order[#order + 1] = i end
+    run.order = order
+end
+
+-- The stations known from the first `upto` points read of the run in `s`.
+local function stations_so_far(s, upto)
+    local run = s.run
+    local got = {}
+    for pos = 1, upto do got[run.order[pos]] = s.rows[pos] end
+    local points, rows = {}, {}
+    for i, p in ipairs(run.samples) do
+        if got[i] ~= nil then points[#points + 1] = p; rows[#rows + 1] = got[i] end
+    end
+    return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100)
+end
+
+local function advance_sampling(refresh, frame_ms)
+    if not Patrol.cfg.thin_cover then Patrol.sampling = nil; return end
+    -- Snow is read until snow_ms_per_tick of this check is used (twice that for two minutes after F10), so a fast
+    -- PC reads more each check and a slow one less, and a check never takes long enough to be felt.
+    -- snow_points_per_tick is only an upper limit. os.clock is wall time on Windows.
+    local budget = Patrol.cfg.snow_points_per_tick
+    local budget_ms = frame_ms or Patrol.cfg.snow_ms_per_tick
+    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget_ms = budget_ms * 2 end
+    local started = os.clock()
+    local function used_ms() return (os.clock() - started) * 1000 end
+    while budget > 0 and used_ms() < budget_ms do
+        local s = Patrol.sampling
+        if s and (Patrol.runs[s.key] ~= s.run or s.run.signature ~= s.signature) then s = nil; Patrol.sampling = nil end
+        if not s then
+            -- Next run that is due, after the last one read (in key order).
+            local keys = {}
+            for k, run in pairs(Patrol.runs) do
+                if run.samples and #run.samples > 0 and Patrol.tick >= (run.next_cover or 0) and wanted(k) then keys[#keys + 1] = k end
+            end
+            if #keys == 0 then return end
+            table.sort(keys)
+            local pick = keys[1]
+            for _, k in ipairs(keys) do if k > (Patrol.sample_after or '') then pick = k break end end
+            Patrol.sample_after = pick
+            local run = Patrol.runs[pick]
+            if not run.order then plan_reading(run) end
+            s = {key = pick, run = run, signature = run.signature, pos = 1, rows = {},
+                full = false}
+            Patrol.sampling = s
+        end
+        local run = s.run
+        if not run.order then plan_reading(run) end
+        local total = #run.order
+        local limit = (s.full or s.pos > run.coarse_n) and total or run.coarse_n
+        -- Through files (PatrolSnow.dll) batches are up to 512 points: a call costs about the same whatever its size,
+        -- so batches are never made smaller to fit the time left (that only adds calls); the loop stops once the
+        -- time is used. The C++ reader (PatrolCore) has no per-call cost to speak of and takes the whole run at once.
+        local most = Native.snow_reader() == 'core' and Native.snow_batch() or math.min(Native.snow_batch(), 512)
+        if frame_ms then most = math.min(most, 256) end      -- between checks: small pieces, so no frame is felt
+        local n = math.min(budget, limit - s.pos + 1, most)
+        local slice = {}
+        for i = 1, n do slice[i] = run.samples[run.order[s.pos + i - 1]] end
+        -- Points the game says are outside the run are never read (asked once per point, the geometry is kept).
+        -- Only the two outer points of a cross-section are asked: the inner ones lie well inside the corridor
+        -- width, and each question is a call into the game (about 0.1 ms), which made the first reading slow.
+        -- Asking the game is a function call per point, so the first reading of a big batch stops asking when the
+        -- check's time is used and leaves the rest of the batch for the next check.
+        local inside = {}
+        for i, p in ipairs(slice) do
+            if p.inside == nil and not p.outer then p.inside = 'assumed' end
+            if p.inside == nil then
+                if i > 1 and used_ms() >= budget_ms then
+                    for j = #slice, i, -1 do slice[j] = nil end
+                    n = i - 1
+                    break
+                end
+                local answer = Native.in_corridor(run.trail.id, p.x, p.y, p.z)
+                p.inside = answer == nil and 'unknown' or answer
+            end
+            if p.inside ~= false then inside[#inside + 1] = p end
+        end
+        local rows = #inside > 0 and Native.sample_snow(inside) or {}
+        if rows and #inside > 0 then
+            local all, k = {}, 0
+            for i, p in ipairs(slice) do
+                if p.inside ~= false then k = k + 1; all[i] = rows[k] else all[i] = false end
+            end
+            rows = all
+        elseif rows then
+            for i = 1, n do rows[i] = false end
+        end
+        budget = budget - n
+        if not rows then
+            run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick + refresh
+            Patrol.sampling = nil
+            return
+        end
+        for _, row in ipairs(rows) do s.rows[#s.rows + 1] = row end
+        s.pos = s.pos + n
+        if s.pos > total or (s.pos > run.coarse_n and not s.full and not s.refining) then
+            local stations = stations_so_far(s, s.pos - 1)
+            local snow = Rules.snow(stations, Patrol.cfg)
+            local cover = snow and snow.cover
+            local deep = cover ~= nil and cover >= Patrol.cfg.thin_open_cm + 30
+            if s.pos > total or deep or s.refining == false then
+                run.snow_map = {stations = stations, tick = Patrol.tick}
+                if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then
+                    log(string.format('Snow read: %s done after %d of %d points, cover %s (tick %d)', name_of(run), s.pos - 1, total, tostring(cover), Patrol.tick))
+                end
+                run.cover, run.snow = cover, snow
+                run.decide_now = true        -- decided at the next check, not when the run's turn to be read comes
+                run.next_cover = Patrol.tick + refresh * ((deep and s.pos <= total) and 3 or 1)
+                -- Too little of the run could be read: the game streams snow tiles in after a resort loads, so the
+                -- first reading can come back empty. Try again in a few seconds instead of a full refresh later.
+                if not snow then run.next_cover = Patrol.tick + math.min(refresh, math.max(1, math.ceil(5000 / Patrol.cfg.tick_ms))) end
+                Patrol.sampling = nil
+            else
+                s.refining = true            -- thin or unclear: read the rest of the run
+            end
+        end
+    end
+end
+
+-- Where the snow is read and what it found, run by run (F10). Each station shows its thinnest point; the line
+-- and its two sides are listed for the thinnest stations. Also tries to draw the points in the world for a
+-- few seconds (the game build may not draw debug shapes; F10 also shows them as dots on the screen).
+function Patrol.snow_map()
+    local only = nil
+    if not only and (not Patrol.snow_all_until or Patrol.tick >= Patrol.snow_all_until) then
+        -- First press: read every run for two minutes; press again afterwards for the map.
+        Patrol.snow_all_until = Patrol.tick + math.ceil(120000 / Patrol.cfg.tick_ms)
+        for _, run in pairs(Patrol.runs) do run.next_cover = 0 end
+        log('Snow map: reading the snow under every run for two minutes; press F10 again afterwards.')
+    end
+    local function depth(cm) return cm and string.format('%.0f', cm) or '?' end
+    local names = {}
+    for k in pairs(Patrol.runs) do names[#names + 1] = k end
+    table.sort(names)
+    log(string.format('Snow map: %d runs; a cross-section every %.0f m (%d at most), %d points across the run; a cross-section counts as its best %.0f m lane; closes for %.0f m below %.0f cm, reopens with no %.0f m below %.0f cm (cm)',
+        #names, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations, Patrol.cfg.snow_lane_points, Patrol.cfg.snow_lane_m,
+        Patrol.cfg.thin_stretch_m, Patrol.cfg.thin_close_cm, Patrol.cfg.thin_stretch_m, Patrol.cfg.thin_open_cm))
+    local all_stations = {}
+    for _, k in ipairs(names) do
+        local run = Patrol.runs[k]
+        local map = run.snow_map
+        if not map then
+            log(string.format('  %s: not read yet', name_of(run)))
+        else
+            local parts, worst, worst_at = {}, math.huge, nil
+            for i, st in ipairs(map.stations) do
+                parts[#parts + 1] = depth(st.total or nil)
+                if st.total and st.total < worst then worst, worst_at = st.total, i end
+            end
+            local snow = run.snow
+            local segments = #(run.trail.curves or {})
+            log(string.format('  %s: %d segment%s read, best lane %s cm; cross-sections top to bottom: %s', name_of(run), segments,
+                segments == 1 and '' or 's', depth(run.cover), table.concat(parts, ' ')))
+            if snow and snow.thin_m > 0 then
+                log(string.format('    thin (below %.0f cm): %.0f m, from %.0f m to %.0f m down the run', Patrol.cfg.thin_close_cm,
+                    snow.thin_m, snow.thin_from or 0, snow.thin_to or 0))
+            end
+            if worst_at then
+                local st = map.stations[worst_at]
+                local across = {}
+                for i, d in ipairs(st.depths or {}) do across[i] = depth(d) end
+                log(string.format('    shallowest: cross-section %d at %.0f, %.0f, %.0f m down, %s wide; left to right: %s', worst_at, st.x, st.y,
+                    (st.along or 0) / 100, st.width and string.format('%.0f m', st.width / 100) or 'width unknown', table.concat(across, ' ')))
+            end
+            if not only or only == k then
+                for _, st in ipairs(map.stations) do
+                    if st.z then all_stations[#all_stations + 1] = st end
+                end
+            end
+        end
+    end
+    -- The same stations as coloured dots on the run itself (the run open in the panel, else every run read).
+    -- F10 again hides them.
+    if Patrol.cfg.snow_overlay then
+        local ok, Overlay = pcall(require, 'patrol_overlay')
+        if ok then
+            if Overlay.active() then
+                Overlay.hide()
+                log('Snow map: dots hidden')
+            else
+                local placed, note = Overlay.show(Native.world_object(), Patrol.world, Patrol.overlay_stations(), Patrol.cfg, Patrol.overlay_stations)
+                log(string.format('Snow map: %d dots shown on the run%s (F10 hides them; they go away after two minutes)', placed, note and (' - ' .. note) or ''))
+            end
+        else
+            log('Snow map: dots unavailable: ' .. tostring(Overlay))
+        end
+    end
+end
+
+-- What the dots show right now: the stations of the run open in the panel, else of every run read so far
+-- (every second station, to keep the number of dots down).
+function Patrol.overlay_stations()
+    local only = nil
+    local list = {}
+    for k, run in pairs(Patrol.runs or {}) do
+        local map = run.snow_map
+        if map and (not only or only == k) then
+            -- A quick look reads only some stations; the others keep what was read last, so the dots on a run
+            -- don't come and go with the kind of reading.
+            local cache = run.dot_cache
+            if not cache or cache.signature ~= run.signature then cache = {signature = run.signature}; run.dot_cache = cache end
+            for i, st in ipairs(map.stations) do
+                local n = st.station or i
+                if st.z then cache[n] = {x = st.x, y = st.y, z = st.z, total = st.total} end
+            end
+            for n, st in pairs(cache) do
+                if n ~= 'signature' and (only or n % 2 == 1) then
+                    list[#list + 1] = {id = k .. '#' .. n, x = st.x, y = st.y, z = st.z, total = st.total}
+                end
+            end
+        end
+    end
+    return list
+end
+
 function Patrol.step()
     Patrol.tick = Patrol.tick + 1
     local flags = Patrol.flags
     Patrol.flags = {}
+    if flags.snow_map and Patrol.clock and Patrol.runs then Patrol.snow_map() end
     if flags.reload then Patrol.load_config(); log('settings reloaded') end
     if flags.enable ~= nil and flags.enable ~= Patrol.enabled then
         Patrol.enabled = flags.enable
@@ -246,10 +513,36 @@ function Patrol.step()
 
     local key = Native.world_key()
     if not key then Patrol.clock = nil; if flags.report then Patrol.report() end; return end
-    if key ~= Patrol.world then Patrol.world = key; world_changed() end
+    if key ~= Patrol.world then
+        Patrol.world = key
+        world_changed()
+        -- A resort that has just loaded is still being set up, and the engine collects the old world's garbage
+        -- right after: touch nothing of it (and keep the panel, dots and snow reader idle) for a few seconds.
+        Patrol.settle_until = Patrol.tick + math.max(0, math.ceil((Patrol.cfg.settle_seconds or 5) * 1000 / Patrol.cfg.tick_ms))
+    end
+    if Patrol.settle_until and Patrol.tick < Patrol.settle_until then
+        Patrol.clock = nil
+        if flags.report then Patrol.report() end
+        return
+    end
 
     local clock = Native.clock()
-    local trails = clock and Native.trails()
+    -- The heavy work is spread over `spread` checks: runs are read in the first, snow in the second.
+    local refresh = math.max(1, math.floor(Patrol.cfg.cover_refresh_seconds * 1000 / Patrol.cfg.tick_ms + 0.5))
+    local spread = Patrol.cfg.spread
+    local phase = (Patrol.tick - 1) % spread
+    if phase ~= 0 then
+        Patrol.clock = clock
+        if Patrol.runs and next(Patrol.runs) then advance_sampling(refresh) end
+        if flags.report then Patrol.report() end
+        return
+    end
+    -- Big resorts are examined in turns: only a few runs are read in full per check.
+    local trails, partial
+    local read_started = os.clock()
+    if clock then trails, partial = Native.trails(Patrol.cfg.runs_per_tick, Patrol.cfg.read_all_segments) end
+    Patrol.timing.read = (os.clock() - read_started) * 1000
+    local batch = partial or nil
     if not clock or not trails then Patrol.clock = nil; if flags.report then Patrol.report() end; return end
     Patrol.clock = clock
     local system = Patrol.cfg.units ~= 'auto' and Patrol.cfg.units or Native.measurement_system()
@@ -285,8 +578,8 @@ function Patrol.step()
                 end
             end
         end
-        prepare(run, trail)
-        if not summit or run.top.z > summit.z then summit = run.top end
+        if trail.fresh or not run.profile then prepare(run, trail) else run.trail = trail; trail.pitch_deg = run.profile.pitch_deg end
+        if run.top and (not summit or run.top.z > summit.z) then summit = run.top end
     end
     for k, run in pairs(Patrol.runs) do
         if not seen[k] then
@@ -313,20 +606,30 @@ function Patrol.step()
     end
     Patrol.last_danger = Patrol.danger
 
-    local refresh = math.max(1, math.floor(Patrol.cfg.cover_refresh_seconds * 1000 / Patrol.cfg.tick_ms + 0.5))
+    if spread == 1 then advance_sampling(refresh) end
     local index = 0
+    local switches              -- the switches of runs decided out of turn, read in one pass when first needed
     for _, trail in ipairs(trails) do
         index = index + 1
         local k = Store.key(trail)
         local run = Patrol.runs[k]
-        -- Spread snow sampling over time: a few runs per tick.
-        if Patrol.cfg.thin_cover and Patrol.tick >= (run.next_cover or 0) then
-            local rows = Native.sample_snow(run.samples)
-            run.cover = rows and Rules.cover(rows, Patrol.cfg.thin_percentile) or nil
-            run.next_cover = Patrol.tick + refresh + (index % refresh)
-        elseif not Patrol.cfg.thin_cover then
-            run.cover = nil
+        if batch and not trail.fresh then
+            -- Big resorts read a few runs per check in turns, which took over a minute to come round on a 53-run
+            -- resort. A run whose snow was just read is decided now, with its switch read right now.
+            if not run.decide_now then goto next_run end
+            if not switches then
+                local ids = {}
+                for _, t in ipairs(trails) do
+                    local r = Patrol.runs[Store.key(t)]
+                    if r and r.decide_now and not t.fresh then ids[#ids + 1] = t.id end
+                end
+                switches = Native.disabled_many(ids)
+            end
+            if switches[trail.id] == nil then goto next_run end
+            trail.disabled = switches[trail.id]
         end
+        run.decide_now = nil
+        if not Patrol.cfg.thin_cover then run.cover, run.snow = nil, nil end
         local _, temperature = Native.weather(run.top.x, run.top.y, run.top.z)
         run.temperature = temperature or summit_temperature
         local grooming = Patrol.cfg.grooming and Native.grooming(trail.id) or false
@@ -345,6 +648,7 @@ function Patrol.step()
             remember(name_of(run) .. ': ' .. message)
         end
         record(k, run.mem)
+        ::next_run::
     end
     save_records()
     if flags.report then Patrol.report() end
@@ -400,6 +704,11 @@ function Patrol.panel_status(name, game_status)
     local function result(text, tone)
         return {text = text, tone = tone, key = key, allowed = key and Patrol.settings[key] or {}}
     end
+    -- The patrol reads each run's open/closed switch only now and then; the run in the panel is asked right now.
+    if #found == 1 then
+        local live = Native.disabled_now(found[1].run.trail.id)
+        if live ~= nil then found[1].run.trail.disabled = live end
+    end
     local game = game_closure(game_status)
     if game and not (#found == 1 and found[1].run.trail.disabled) then return result(game, 'closed') end
     if not Patrol.clock then return result('The ski patrol starts once the resort is running.', 'info') end
@@ -439,14 +748,51 @@ function Patrol.panel_status(name, game_status)
         run.profile and run.profile.pitch_deg or 0) .. note, 'open')
 end
 
+-- How long each check takes (CPU milliseconds on the game thread), for the report and for the log when one is slow.
+Patrol.timing = {count = 0, total = 0, max = 0, slow_logged = 0}
 local function guarded_step()
+    local started = os.clock()
     local ok, failure = pcall(Patrol.step)
+    local ms = (os.clock() - started) * 1000
+    local t = Patrol.timing
+    if Patrol.clock then
+        t.count, t.total, t.max, t.last = t.count + 1, t.total + ms, math.max(t.max, ms), ms
+        if ms > 10 and t.slow_logged < 10 then
+            t.slow_logged = t.slow_logged + 1
+            local n = 0
+            for _ in pairs(Patrol.runs) do n = n + 1 end
+            log(string.format('slow check: %.1f ms for %d runs (reading the runs %.1f ms)', ms, n, t.read or 0))
+        end
+    end
     if not ok then
         Patrol.failures = (Patrol.failures or 0) + 1
         if Patrol.failures <= 5 then log('error: ' .. tostring(failure)) end
     end
 end
 Patrol.guarded_step = guarded_step
+
+-- Between checks: with the C++ reader a run costs about a millisecond to read, so the once-a-second check was
+-- what made a full pass over a big resort take minutes. Snow is also read every other frame, for
+-- snow_ms_per_frame, which is too little to be felt. The PatrolSnow.dll fallback goes through files, so it stays
+-- with the checks.
+local frame_errors = 0
+local function sample_between_checks()
+    local ms = Patrol.cfg and Patrol.cfg.snow_ms_per_frame or 0
+    if ms <= 0 or not (Patrol.enabled and Patrol.clock and Patrol.runs and next(Patrol.runs)) then return end
+    if Native.snow_reader() ~= 'core' then return end
+    if Native.world_key() ~= Patrol.world then return end           -- the resort changed: wait for the next check
+    if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then ms = ms * 2 end
+    local refresh = math.max(1, math.floor(Patrol.cfg.cover_refresh_seconds * 1000 / Patrol.cfg.tick_ms + 0.5))
+    local ok, failure = pcall(advance_sampling, refresh, ms)
+    if not ok and frame_errors < 5 then
+        frame_errors = frame_errors + 1
+        log('error (snow between checks): ' .. tostring(failure))
+    end
+end
+Patrol.sample_between_checks = sample_between_checks
+if type(LoopInGameThreadAfterFrames) == 'function' then
+    pcall(LoopInGameThreadAfterFrames, 2, sample_between_checks)
+end
 
 -- The Mods menu can switch the mod off and on without a restart, and the loader
 -- reports managed key presses as requests; both only set flags for the next step.
@@ -456,6 +802,7 @@ local function poll_loader()
         Patrol.flags.report = true
     end, {
         ['Write patrol report'] = function() Patrol.flags.report = true end,
+        ['Write snow map'] = function() Patrol.flags.snow_map = true end,
         ['Pause or resume patrol'] = function()
             Patrol.flags.enable = not Patrol.enabled
             Patrol.flags.report = true
@@ -495,6 +842,7 @@ function Patrol.install()
     end
     Mod.start()
     Mod.bind('F9', nil, 'Write patrol report', function() Patrol.flags.report = true end)
+    Mod.bind('F10', nil, 'Write snow map', function() Patrol.flags.snow_map = true end)
     Mod.bind('F9', 'CONTROL', 'Pause or resume patrol', function()
         Patrol.flags.enable = not Patrol.enabled
         Patrol.flags.report = true
@@ -519,4 +867,42 @@ if Patrol.cfg.trail_panel then
         log('trail panel unavailable: ' .. tostring(Panel))
     end
 end
+-- The game's own Open/Closed switch (found by the probe: it calls OnOpenClosedToggleClicked on the panel and
+-- never SetTrailDisabled from script). After each click the run's switch is read at once, so the patrol and
+-- the panel know about it without waiting for their slow rotation.
+function Patrol.switch_clicked(widget)
+    if not widget or not Patrol.clock then return end
+    local name
+    pcall(function() name = widget.TrailNameLabel:GetText():ToString() end)
+    local found = runs_named(name or '')
+    if #found ~= 1 then return end
+    local live = Native.disabled_now(found[1].run.trail.id)
+    if live ~= nil then found[1].run.trail.disabled = live end
+    if Patrol.panel and Patrol.panel.refresh then pcall(Patrol.panel.refresh) end
+end
+
+local function hook_switch(tries)
+    if type(RegisterHook) ~= 'function' then return end
+    local ok = pcall(RegisterHook, '/Script/SkiResortSimulator.TrailEditWidget:OnOpenClosedToggleClicked',
+        function() end,
+        function(self)
+            pcall(function() Patrol.switch_clicked(self:get()) end)
+        end)
+    if not ok and tries > 0 and type(ExecuteWithDelay) == 'function' then
+        ExecuteWithDelay(20000, function() hook_switch(tries - 1) end)
+    elseif not ok then
+        log('Open/Closed switch hook unavailable; the panel reads the switch live instead')
+    end
+end
+hook_switch(3)
+
+-- The snow dots (F10). Optional too.
+if Patrol.cfg.snow_overlay then
+    local ok, Overlay = pcall(require, 'patrol_overlay')
+    if ok then
+        local started, failure = pcall(Overlay.install, Patrol)
+        if not started then log('snow dots unavailable: ' .. tostring(failure)) end
+    end
+end
+
 return Patrol

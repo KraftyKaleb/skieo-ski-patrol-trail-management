@@ -1,14 +1,8 @@
-***AI GENERATED CONTENT DISCLAIMER: I've had fun playing Ski-E-O so far, and this project is a fun test of claude code's skill. I am in no way fully confident that the mod will be free of all bugs or security issues, so use it at your own risk. I (human Kaleb) have tested the project against a local save and have not observed anything particularly worrisome. Have fun and let me know if you find any issues :)***
-
 # Ski Patrol Trail Management (`ski-patrol-trail-management`)
 
-A Ski-E-O! mod that adds a ski patrol trail management function. The patrol watches the weather, the snow and
+A Ski-E-O! mod that adds a ski patrol. The patrol watches the weather, the snow and
 the snowcats, closes runs when they're unsafe and reopens them when conditions
 recover. It works on every resort, including the stock maps.
-
-## Screenshots
-<img width="531" height="248" alt="image" src="https://github.com/user-attachments/assets/50c30023-4bad-4b98-a18e-65daa905a9a0" />
-<img width="525" height="305" alt="image" src="https://github.com/user-attachments/assets/87642b49-8d59-49c9-a2b8-611915187838" />
 
 ## What it does
 
@@ -20,7 +14,7 @@ them have cleared (and it has been closed for at least half a game hour):
 | --- | --- | --- |
 | **Avalanche danger** | The resort's danger level reaches 3 and the run has a 30° pitch, 25° at level 4, 20° at level 5. | The danger drops below that, plus **2 game hours of control work**. If the danger rises again during control work, the wait starts over. |
 | **Blizzard** | Native blizzard weather, on runs with a 22° pitch or a native expert/extreme rating. | 1 game hour after the blizzard ends. |
-| **Thin cover** | The thinnest 10 % of the run has less than 25 cm of snow. | 35 cm or more. |
+| **Thin snow** | For 20 m or more in a row, no 5 m wide lane across the run has 25 cm of snow. | No 20 m stretch is below 35 cm. Without a snow reading the closure is kept 2 game hours, then let go. |
 | **Grooming** | A snowcat grooming job is active on the run. | The job ends. A job that runs longer than 4 hours is ignored, so a run can't stay closed for good. |
 | **Extreme cold** | −30 °C at the top of the run. | −26 °C. |
 
@@ -33,8 +27,15 @@ more of new snow (wet snow).
 
 **Steepness** is measured from the run's own geometry: the steepest average pitch
 over any 20 m section. The game's difficulty rating is used too, where it's
-available. Only a run's **first segment** is measured: reading the rest of a
-multi-segment run crashes the game on build CL8198 with UE4SS 4.0..
+available. Every segment of a run is measured (`read_all_segments = false` in `config.lua` goes back
+to the first segment only, as before 0.4.1).
+
+**How snow is read.** A cross-section of the run is read every 10 m, with 5 points spread across the run's
+own width (the game's corridor width). Points the game says are outside the run are left out. A
+cross-section is skiable when some 5 m wide lane across it has enough snow, so a thin edge, a dug-out spot
+by a lift or a hut beside the run never closes it on its own, wherever it is on the run. The run closes only
+when cross-sections without such a lane go on for 20 m. F10 writes the snow map: every cross-section, the
+thin stretch, and the points across the shallowest one.
 
 **Your closures win.** The patrol never opens a run you closed. If you reopen a
 run the patrol closed, it leaves that run alone for 24 game hours.
@@ -76,7 +77,7 @@ reopens its runs when conditions recover.
 Every closure and reopening goes in the log with its reason. A report looks like this:
 
 ```text
-[Ski Patrol] Report (version 0.1.0)
+[Ski Patrol] Report (version 0.1.5)
 [Ski Patrol]   Weather: blizzard, -9 °C at the top. New snow (model): 25 cm. Avalanche danger: 3 (considerable).
 [Ski Patrol]   Snow cover readings: available (ok)
 [Ski Patrol]   "Bunny Hill": 6° steepest, 300 m, cover 120 cm. open
@@ -98,13 +99,15 @@ Install it from the Mods menu / Mod Manager, or by hand: unzip `ski-patrol-trail
 (or add an empty `enabled.txt` to the folder). It loads when the game starts. The mod's `Id` and
 folder name are `ski-patrol-trail-management`; keep them.
 
-**Snow cover readings** come from a small native library that ships with the mod,
-`Native/PatrolSnow.dll` (source and build line in `Native/`). Lua can't read the game's
-snow, so the library reads the game's CPU snow tiles, read-only and on the game thread.
+**Snow cover readings** come from native code that ships with the mod. Since 0.5 that is
+`dlls/main.dll`, a small UE4SS C++ mod (PatrolCore, source in `Native/PatrolCore/`) that UE4SS
+starts next to the Lua scripts. It reads the snow inside the game in one call per run, with no
+files in between. When it isn't loaded, the mod falls back to `Native/PatrolSnow.dll`, which
+answers through files and is slower. Lua can't read the game's snow, so both read the game's CPU snow tiles, read-only and on the game thread.
 Before it touches any memory it checks four exact code fingerprints of the game's own
 snow cache routines, so on a game build it doesn't recognise it refuses and the
 thin-cover rule turns itself off (the report and the trail panel say so). Nothing in the
-game is changed. It talks to Lua through three small files in `%LOCALAPPDATA%`
+game is changed. The fallback talks to Lua through three small files in `%LOCALAPPDATA%`
 (`Ski-E-O-Mod-ski-patrol-trail-management-snow.job`, `.bin`, `.status`). The snow reading code is derived
 from the skieomod loader's sampler (BSD-3-Clause, see `Native/LICENSE-skieomod`); you do
 not need that loader.
@@ -132,13 +135,47 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `storm_clear_hours` | 1 | Wait after a blizzard. |
 | `thin_cover` | `true` | Use the thin-cover rule. |
 | `thin_close_cm`, `thin_open_cm` | 25, 35 | Close and reopen depths. |
+| `thin_stretch_m` | 20 | How long a thin stretch must be to close the run (and to keep it closed, at the reopen depth). |
+| `snow_lane_m`, `snow_lane_points` | 5, 5 | Width of a skiable lane, and points read across the run. |
+| `snow_sample_spacing_m`, `snow_stations` | 10, 128 | Metres between cross-sections, and the most cross-sections on one run. |
+| `snow_unknown_hold_hours` | 2 | How long a thin-snow closure is kept while the snow can't be read. |
 | `grooming`, `grooming_max_hours` | `true`, 4 | Close during grooming. |
 | `cold`, `cold_close_c`, `cold_open_c` | `true`, −30, −26 | Extreme cold. |
 | `min_closed_hours` | 0.5 | Shortest closure. |
 | `override_hours` | 24 | How long a run you reopened is left alone. |
 | `units` | `'auto'` | Units in messages: `'auto'` (the game's Measurement System), `'metric'` or `'imperial'`. |
 | `trail_panel` | `true` | Show the Ski patrol section in the trail panel. Set `false` (and restart the game) if it causes any trouble. |
-| `tick_ms` | 2000 | Real milliseconds between patrol checks. |
+| `tick_ms` | 1000 | Real milliseconds between patrol checks. |
+| `snow_ms_per_tick` | 4 | Milliseconds of each check spent reading snow (twice that for two minutes after F10). A frame at 60 fps is 16.7 ms. |
+| `snow_ms_per_frame` | 1.5 | With the C++ reader, snow is also read every other frame between checks for this many milliseconds (twice that after F10), so a big resort is read in seconds. 0 reads only in checks. |
+| `snow_points_per_tick` | 4096 | Most snow points read in one check, however fast the PC is. |
+| `runs_per_tick` | 3 | Runs read in full per check. Bigger resorts are read in turns so a check stays short: after loading, runs appear over the first few checks, and a run you close by hand is noticed within one turn (about the number of runs divided by this, in seconds). |
+
+## Not tested in the game yet
+
+This was written against what the game and the skieomod loader's source expose (the
+game's trail, time, weather, grooming and snow systems) and checked with automated
+tests against a fake game. The snow reader's fingerprints were confirmed against the
+CL8198 `skieogame.exe`, but its memory reads have only run against a fake snow cache. **It hasn't run inside Ski-E-O! yet.** Please check:
+
+1. **Startup:** the UE4SS log shows `[Ski Patrol] 0.1.5 loaded`.
+2. **The report:** press F9 in a resort. Each run should be listed with a believable
+   steepness and length, and the weather should match the game's. If no runs are
+   listed or you see `[Ski Patrol] error:`, send the log lines.
+3. **Closing works:** force a blizzard (or set `storm_pitch_deg = 0` and wait for
+   one). Runs should show as closed in the game's UI and guests should stop taking
+   them. Check that skiers already on a run don't get stuck.
+4. **Your closures:** close a run yourself, then confirm the patrol never reopens it.
+5. **Grooming:** watch a snowcat groom a run. If runs stay closed all day because
+   grooming jobs never finish, set `grooming = false`.
+6. **Snow cover:** the report should say readings are available, with cover values
+   close to the snow depth the game shows.
+7. **Save and load** with a patrol closure, then confirm it still reopens later.
+8. **Trail panel:** open a run the patrol closed. The Ski patrol section should sit
+   under the Open/Closed switch (or at the end of the Edit tab) with the reason.
+   Switch a condition on for that run, then reopen the run with the game's Open/Closed
+   switch and check the text changes. Switch conditions off and on again and check
+   the labels and the saved `run-settings.txt` follow.
 
 ## How it works
 
