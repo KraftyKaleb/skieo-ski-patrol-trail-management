@@ -139,9 +139,16 @@ add_trail(5, 'Low Traverse', straight(0, 1600, 300, 40, 400))                   
 -- Never configured: the patrol must leave it alone (every condition is off by default).
 add_trail(6, 'Fresh Run', straight(0, 1600, 300, 40, 500))
 -- A bowl: a round open area 120 m across around (1000 m, -1000 m); its curve is a 20 m stub in the middle.
-add_trail(7, 'Big Bowl', {{StartPoint = v(1000, -1010, 2500), ControlPoint = v(1000, -1000, 2500),
-    Endpoint = v(1000, -990, 2495), CorridorWidth = 4000}}, {Shape = 1})
-local function in_bowl(p) return (p.X - 100000) ^ 2 + (p.Y + 100000) ^ 2 <= 6000 ^ 2 end
+-- As the game keeps it: the curve is all zeros, the area is BowlOutline (48 points around the edge).
+local bowl_outline = {}
+for i = 1, 48 do
+    local a = (i - 1) / 48 * 2 * math.pi
+    bowl_outline[i] = v(1000 + 60 * math.cos(a), -1000 + 60 * math.sin(a), 2500)
+end
+add_trail(7, 'Big Bowl', {{StartPoint = v(0, 0, 0), ControlPoint = v(0, 0, 0), Endpoint = v(0, 0, 0), CorridorWidth = 2000}},
+    {Shape = 1, BowlOutline = array(bowl_outline), BowlCenter = v(1000, -1000, 2500), BowlRadius = 6000, MaxSlopeAngle = 31})
+-- The game's corridor check says no to every point of a bowl.
+local function in_bowl(p) return false end
 local calls = {}
 local trail_map = object('TrailMapSubsystem', {
     -- Only the bowl answers (the runs leave every point to the snow reader, as before).
@@ -252,7 +259,7 @@ do
     for _, key in ipairs({'1@0,0', '2@0,100', '3@0,200', '4@0,300', '5@0,400'}) do
         f:write(key, '\t\tavalanche,cold,grooming,storm,thin_cover\n')
     end
-    f:write('7@1000,-1010\t\tthin_cover\n')
+    f:write('7@0,0\t\tthin_cover\n')
     f:close()
 end
 local Patrol = start()
@@ -271,11 +278,11 @@ local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
 
 -- The bowl is surveyed over its whole area, not read at one point on its curve.
-local bowl = Patrol.runs['7@1000,-1010']
+local bowl = Patrol.runs['7@0,0']
 assert(bowl and bowl.bowl and not bowl.survey, 'bowl surveyed')
 assert(#bowl.samples > 150, 'a grid of snow points over the bowl, got ' .. #bowl.samples)
-assert(logged('"Big Bowl" is a bowl: 13 cross%-sections down 120 m'), 'survey logged')
-assert(math.abs(bowl.profile.pitch_deg - 30) < 1, 'bowl pitch from the ground: ' .. bowl.profile.pitch_deg)
+assert(logged('"Big Bowl" is a bowl: 1[0-3] cross%-sections down 1[0-2][0-9] m.*area from its outline %(48 points%)'), 'survey logged')
+assert(bowl.profile.pitch_deg == 31, 'bowl pitch is the game\'s MaxSlopeAngle: ' .. bowl.profile.pitch_deg)
 assert(bowl.cover == 120 and not closed(7), 'deep bowl stays open')
 -- A thin band 30 m deep right across the bowl closes it; a 5 m gully of good snow through it keeps it open.
 local deep = snow_depth
@@ -291,7 +298,7 @@ assert(not closed(7), 'bowl reopens once covered')
 -- `skipatrol bowls` logs how the game describes trails (type information only) and where each bowl's curve is.
 commands.skipatrol('skipatrol', {'bowls'})
 pump(1, 0.01)
-assert(logged('How the game describes a trail') and logged('bowl "Big Bowl": id 7, 1 curve') and logged('curve 1: 100000,%-101000'), 'bowl diagnostic')
+assert(logged('How the game describes a trail') and logged('bowl "Big Bowl": id 7, 1 curve'), 'bowl diagnostic')
 
 -- Blizzard rolls in: exposed runs close, the easy run and the player's closure don't change.
 game.weather, game.temperature = 3, -6

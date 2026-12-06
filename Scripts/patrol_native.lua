@@ -228,10 +228,25 @@ function Native.trails(limit, all_segments)
             pcall(function() copy.difficulty = tonumber(unwrap(info.Difficulty)) end)
             -- The trail's shape: 0 a run along its curves, 1 a bowl (an open area; see Rules.bowl_survey).
             pcall(function() copy.shape = tonumber(unwrap(info.Shape)) end)
+            if copy.shape == 1 then
+                -- A bowl: its curve is all zeros; the game keeps the area as BowlOutline (points around its edge,
+                -- read by length and index like AdditionalCurves), BowlCenter and BowlRadius, and its own
+                -- MaxSlopeAngle (degrees).
+                local bowl = {outline = {}}
+                pcall(function() bowl.center = point(info.BowlCenter) end)
+                pcall(function() bowl.radius = tonumber(info.BowlRadius) end)
+                pcall(function() bowl.slope = tonumber(info.MaxSlopeAngle) end)
+                if all_segments then pcall(function()      -- (an array, read like AdditionalCurves: same setting)
+                    local outline = info.BowlOutline
+                    local n = #outline
+                    for i = 1, math.min(n, 1024) do bowl.outline[#bowl.outline + 1] = point(outline[i]) end
+                end) end
+                copy.bowl = bowl
+            end
             if copy.disabled == nil or #copy.curves == 0 then return end
             if trail then
                 -- A closure the patrol made itself since the last read stays until the game says otherwise.
-                trail.name, trail.disabled, trail.curves, trail.difficulty, trail.shape = copy.name, copy.disabled, copy.curves, copy.difficulty, copy.shape
+                trail.name, trail.disabled, trail.curves, trail.difficulty, trail.shape, trail.bowl = copy.name, copy.disabled, copy.curves, copy.difficulty, copy.shape, copy.bowl
             else
                 trail = copy
                 known[id] = trail

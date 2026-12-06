@@ -427,8 +427,10 @@ end
 -- Bowls (wide open areas instead of a line)
 ------------------------------------------------------------------------
 
--- A bowl's curve doesn't trace where people ski, so its snow can't be read along it. Instead the game is asked
--- which points of a grid are inside the bowl (IsPositionInCorridor), and the grid becomes cross-sections every
+-- A bowl's curve doesn't trace where people ski (on CL8239 it is all zeros), so its snow can't be read along it.
+-- Instead a grid is laid over the bowl's area: the game's BowlOutline (or BowlCenter and BowlRadius) says which
+-- points are inside, or failing those the game is asked (IsPositionInCorridor, which says no to every point of a
+-- bowl on CL8239). The grid becomes cross-sections every
 -- `spacing_m` down the fall line with a point every `lane_m` across, exactly like a run's. The same rules then
 -- apply: a cross-section is skiable when some lane across it has enough snow, and the bowl closes only when
 -- unskiable cross-sections run on for thin_stretch_m.
@@ -462,14 +464,54 @@ function Rules.bowl_survey(curves, opts)
         end
         for _, w in ipairs({c.w0, c.w1}) do if finite(w) and w > width then width = w end end
     end
+    -- The game's own outline of the bowl (points around its edge) and its centre and radius, where it has
+    -- them: then whether a point is in the bowl is worked out here, without asking the game.
+    local outline = {}
+    for _, q in ipairs(opts.outline or {}) do
+        if finite(q.x) and finite(q.y) and (q.x ~= 0 or q.y ~= 0) then outline[#outline + 1] = q end
+    end
+    if #outline < 3 then outline = nil end
+    local center = opts.center
+    if center and not (finite(center.x) and finite(center.y) and (center.x ~= 0 or center.y ~= 0)) then center = nil end
+    local bowl_radius = finite(opts.radius) and opts.radius > 0 and opts.radius or nil
+    local inside, source, cz
+    if outline then
+        local oxmin, oxmax, oymin, oymax = math.huge, -math.huge, math.huge, -math.huge
+        for _, q in ipairs(outline) do
+            oxmin, oxmax, oymin, oymax = math.min(oxmin, q.x), math.max(oxmax, q.x), math.min(oymin, q.y), math.max(oymax, q.y)
+        end
+        inside = function(x, y)
+            if x < oxmin or x > oxmax or y < oymin or y > oymax then return false end
+            local hit, j = false, #outline
+            for i = 1, #outline do
+                local a, b = outline[i], outline[j]
+                if (a.y > y) ~= (b.y > y) and x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x then hit = not hit end
+                j = i
+            end
+            return hit
+        end
+        center = center or {x = (oxmin + oxmax) / 2, y = (oymin + oymax) / 2, z = outline[1].z}
+        local far = 0
+        for _, q in ipairs(outline) do far = math.max(far, math.sqrt((q.x - center.x) ^ 2 + (q.y - center.y) ^ 2)) end
+        bowl_radius = far
+        source = 'outline (' .. #outline .. ' points)'
+    elseif center and bowl_radius then
+        local r2 = bowl_radius * bowl_radius
+        inside = function(x, y) return (x - center.x) ^ 2 + (y - center.y) ^ 2 <= r2 end
+        source = 'centre and radius'
+    end
+    if inside then
+        cz = center.z
+        minx, maxx, miny, maxy = center.x, center.x, center.y, center.y
+    end
     if minx == math.huge then return nil end
     local cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
     local half_diag = math.sqrt((maxx - minx) ^ 2 + (maxy - miny) ^ 2) / 2
-    local radius = math.max(B.min_radius_m * 100, half_diag + width / 2)
+    local radius = inside and bowl_radius + 500 or math.max(B.min_radius_m * 100, half_diag + width / 2)
     return {
-        phase = 'fall', cx = cx, cy = cy, cz = high and high.z or 0, radius = radius, width = width,
+        phase = 'fall', cx = cx, cy = cy, cz = cz or (high and high.z) or 0, radius = radius, width = width,
         high = high, low = low, spacing = (opts.spacing_m or 10) * 100, lane = math.max(100, (opts.lane_m or 5) * 100),
-        fall = {}, questions = 0, known = {}, definite = false,
+        fall = {}, questions = 0, known = {}, definite = false, inside = inside, source = source,
     }
 end
 
@@ -624,8 +666,11 @@ function Rules.bowl_step(job, ask)
         if cell then
             job.qpos = job.qpos + 1
             local x, y = bowl_at(job, cell[1], cell[2])
-            local answer = ask.inside and ask.inside(x, y)
-            job.questions = job.questions + 1
+            local answer
+            if job.inside then answer = job.inside(x, y) else
+                answer = ask.inside and ask.inside(x, y)
+                job.questions = job.questions + 1
+            end
             if answer == nil then answer = 'unknown' else answer = answer and true or false end
             if answer ~= 'unknown' then job.definite = true end
             job.known[cell[1]][cell[2]] = answer

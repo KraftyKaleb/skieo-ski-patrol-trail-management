@@ -43,14 +43,13 @@ by a lift or a hut beside the run never closes it on its own, wherever it is on 
 when cross-sections without such a lane go on for 20 m. F10 writes the snow map: every cross-section, the
 thin stretch, and the points across the shallowest one.
 
-**Bowls** (open areas rather than a line) are read over their whole area. A bowl's curve is only a short
-stub, so before 0.3.0 its snow was read at one point. Now the mod first maps the bowl: it asks the game which
-points of a grid are inside it (the area grows until it has found the bowl's edges), and measures the ground
-to find which way is downhill. The bowl then gets a cross-section every 10 m down the fall line with a point
-every 5 m across its real width, and the same rule as a run: it closes only when 20 m in a row has no 5 m
-lane with enough snow. Mapping takes a few hundred to a few thousand questions to the game, spread over a few
-seconds after the resort loads, and is done again only when the bowl is redrawn. The bowl's steepness comes
-from the measured ground too, so avalanche danger applies to it properly.
+**Bowls** (open areas rather than a line) are read over their whole area. A bowl's curve is all zeros in the
+game, so before 0.3.0 its snow was read at a single meaningless point. Now the mod takes the bowl's outline as
+the game keeps it (`BowlOutline`, or `BowlCenter` and `BowlRadius`), measures the ground to find which way is
+downhill, and lays a grid over the area: a cross-section every 10 m down the fall line, with a point every 5 m
+across the bowl's real width. The same rule as a run then applies: the bowl closes only when 20 m in a row has
+no 5 m lane with enough snow. The bowl's steepness is the game's own `MaxSlopeAngle` for it, so avalanche
+danger applies to bowls properly. The grid is worked out once per bowl shape, a little at a time.
 
 **Your closures win.** The patrol never opens a run you closed. If you reopen a
 run the patrol closed, it leaves that run alone for 24 game hours.

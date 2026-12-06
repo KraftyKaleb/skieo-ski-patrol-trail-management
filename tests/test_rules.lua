@@ -263,3 +263,36 @@ local job3 = Rules.bowl_survey(curves, {})
 while not Rules.bowl_step(job3, {inside = inside, height = height}) do end
 assert(#job3.rows == 51 and job3.imax - job3.imin >= 50, 'the area grows to a big bowl')
 end
+
+-- Bowls as the game keeps them (CL8239): the curve is all zeros, the area is BowlOutline / BowlCenter + BowlRadius,
+-- and the game's corridor check says no everywhere. No question about the area goes to the game.
+do
+    local zero = {{{x = 0, y = 0, z = 0}, {x = 0, y = 0, z = 0}, {x = 0, y = 0, z = 0}, w0 = 2000, w1 = 0}}
+    -- An L-shaped outline: 200 m down, 40 m wide, with a 100 m arm at the bottom.
+    local function m(x, y) return {x = x * 100 + 500000, y = y * 100 + 200000, z = 40000} end
+    local outline = {m(0, 0), m(40, 0), m(40, 160), m(140, 160), m(140, 200), m(0, 200)}
+    local asked = 0
+    local ask = {inside = function() asked = asked + 1; return false end,
+        height = function(x, y) return 40000 - (y - 200000) * 0.5 end}
+    local job = Rules.bowl_survey(zero, {outline = outline, center = m(50, 100), radius = 9000})
+    while not Rules.bowl_step(job, ask) do end
+    assert(asked == 0 and job.source:find('outline') and not job.fallback, 'outline used, game not asked')
+    assert(math.abs(job.uy - 1) < 0.01, 'fall line down the slope')
+    assert(#job.rows >= 19 and #job.rows <= 21, 'cross-sections down 200 m: ' .. #job.rows)
+    local widest, narrowest = 0, math.huge
+    for _, r in ipairs(job.rows) do
+        local w = (r.last - r.first + 1) * job.lane
+        widest, narrowest = math.max(widest, w), math.min(narrowest, w)
+    end
+    assert(widest >= 13000 and narrowest <= 4500, 'the arm makes the bottom rows wide: ' .. widest .. ' / ' .. narrowest)
+    for _, p in ipairs(job.samples) do
+        if p.inside == true then
+            local x, y = (p.x - 500000) / 100, (p.y - 200000) / 100
+            assert(x >= -0.1 and x <= 140.1 and y >= -0.1 and y <= 200.1 and not (x > 40.1 and y < 159.9), 'point outside the L')
+        end
+    end
+    -- Centre and radius only.
+    local round = Rules.bowl_survey(zero, {center = m(0, 0), radius = 3000})
+    while not Rules.bowl_step(round, ask) do end
+    assert(asked == 0 and round.source == 'centre and radius' and #round.rows >= 5 and #round.rows <= 7, 'circle')
+end

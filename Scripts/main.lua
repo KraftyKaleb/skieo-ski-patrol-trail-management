@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.4'
+local VERSION = '0.3.5'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -76,6 +76,14 @@ local function signature(trail)
     for _, c in ipairs(trail.curves) do
         for _, p in ipairs(c) do parts[#parts + 1] = string.format('%d,%d,%d', p.x // 50, p.y // 50, p.z // 50) end
     end
+    local bowl = trail.shape == 1 and trail.bowl
+    if bowl then
+        -- A bowl's curve is all zeros: its shape is its outline.
+        parts[#parts + 1] = 'bowl'
+        if bowl.center then parts[#parts + 1] = string.format('%d,%d', bowl.center.x // 50, bowl.center.y // 50) end
+        parts[#parts + 1] = tostring(bowl.radius and math.floor(bowl.radius / 50))
+        for _, p in ipairs(bowl.outline or {}) do parts[#parts + 1] = string.format('%d,%d', p.x // 50, p.y // 50) end
+    end
     return (trail.shape == 1 and 'bowl:' or '') .. table.concat(parts, ';')
 end
 
@@ -91,8 +99,10 @@ local function prepare(run, trail)
             -- A bowl: its curve isn't where people ski. Its area is surveyed first, a little each check
             -- (advance_surveys); until then it has no snow points, and its pitch is the curve's.
             samples = {}
+            local bowl = trail.bowl or {}
             survey = Rules.bowl_survey(trail.curves, {spacing_m = Patrol.cfg.snow_sample_spacing_m,
-                lane_m = math.max(2.5, Patrol.cfg.snow_lane_m)})
+                lane_m = math.max(2.5, Patrol.cfg.snow_lane_m), outline = bowl.outline, center = bowl.center,
+                radius = bowl.radius})
         else
             samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
                 {lanes = Patrol.cfg.snow_lane_points, edge_cm = Patrol.cfg.snow_edge_offset_m * 100})
@@ -351,11 +361,18 @@ local function advance_surveys(budget_ms)
             run.top = top
             run.trail.pitch_deg = run.profile.pitch_deg
         end
+        -- The game's own steepest slope of the bowl, where it has one, is the bowl's pitch.
+        local slope = run.trail.bowl and run.trail.bowl.slope
+        if slope and slope > 0 and slope < 90 then
+            run.profile.pitch_deg = slope
+            run.trail.pitch_deg = slope
+        end
         local widest = 0
         for _, r in ipairs(job.rows) do widest = math.max(widest, (r.last - r.first + 1) * job.lane) end
         log(string.format('%s is a bowl: %d cross-sections down %.0f m, up to %.0f m across, %d snow points (%d questions to the game%s)',
             name_of(run), #job.rows, run.profile.length_m, widest / 100, #job.samples, job.questions,
-            job.fallback and "; the game didn't say where the bowl is, so its width around its middle is used" or ''))
+            job.fallback and "; the game didn't say where the bowl is, so its width around its middle is used"
+                or (job.source and ('; area from its ' .. job.source) or '')))
         -- Diagnostic (0.3.x): once a session, log what the bowl's curves are (as `skipatrol bowls` does).
         if job.fallback and not Patrol.described_bowls then Patrol.described_bowls = true; Patrol.flags.describe = true end
     end
