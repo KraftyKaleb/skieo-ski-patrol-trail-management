@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.2'
+local VERSION = '0.3.3'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -574,10 +574,14 @@ function Patrol.step()
         for _, line in ipairs(Native.describe_trail_type()) do log(line) end
         for _, run in pairs(Patrol.runs or {}) do
             if run.bowl then
-                local c = run.trail.curves[1]
-                log(string.format('  bowl %s: id %s, curve %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f, width %s to %s', name_of(run),
-                    tostring(run.trail.id), c[1].x, c[1].y, c[1].z, c[2].x, c[2].y, c[2].z, c[3].x, c[3].y, c[3].z,
-                    tostring(c.w0), tostring(c.w1)))
+                local cs = run.trail.curves
+                log(string.format('  bowl %s: id %s, %d curve%s (the patrol\'s own copy)', name_of(run), tostring(run.trail.id),
+                    #cs, #cs == 1 and '' or 's'))
+                for i, c in ipairs(cs) do
+                    if i > 40 then log('    ...'); break end
+                    log(string.format('    curve %d: %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f, width %s to %s', i,
+                        c[1].x, c[1].y, c[1].z, c[2].x, c[2].y, c[2].z, c[3].x, c[3].y, c[3].z, tostring(c.w0), tostring(c.w1)))
+                end
             end
         end
     end

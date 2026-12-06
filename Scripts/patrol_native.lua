@@ -321,6 +321,25 @@ function Native.describe_trail_type()
         end)
     end)
     if not found then add('  RegisteredTrails not found on the trail map class') end
+    -- The structs and enums trails are made of, found by name (type objects only, nothing of a trail is read).
+    if type(StaticFindObject) == 'function' then
+        for _, n in ipairs({'TrailInfo', 'TrailData', 'RegisteredTrail', 'RegisteredTrailInfo', 'TrailRecord',
+                'TrailEntry', 'TrailRegistration', 'TrailDefinition', 'TrailNode', 'TrailCurve', 'TrailBowl', 'BowlInfo',
+                'BowlData', 'TrailArea', 'TrailPolygon', 'TrailShapeData'}) do
+            local ok, st = pcall(StaticFindObject, '/Script/SkiResortSimulator.' .. n)
+            if ok and valid(st) then
+                add('  struct ' .. n .. ': ' .. table.concat(fields(st, 1), ', '))
+            end
+        end
+        for _, n in ipairs({'ETrailShape', 'ETrailType', 'ETrailKind'}) do
+            local ok, en = pcall(StaticFindObject, '/Script/SkiResortSimulator.' .. n)
+            if ok and valid(en) then
+                local names = {}
+                pcall(function() en:ForEachName(function(name, value) names[#names + 1] = name:ToString() .. '=' .. tostring(value) end) end)
+                add('  enum ' .. n .. ': ' .. table.concat(names, ', '))
+            end
+        end
+    end
     -- Every other field of the trail map and its functions, with their parameters.
     local others = {}
     pcall(function()

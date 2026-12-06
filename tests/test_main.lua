@@ -291,7 +291,7 @@ assert(not closed(7), 'bowl reopens once covered')
 -- `skipatrol bowls` logs how the game describes trails (type information only) and where each bowl's curve is.
 commands.skipatrol('skipatrol', {'bowls'})
 pump(1, 0.01)
-assert(logged('How the game describes a trail') and logged('bowl "Big Bowl": id 7, curve'), 'bowl diagnostic')
+assert(logged('How the game describes a trail') and logged('bowl "Big Bowl": id 7, 1 curve') and logged('curve 1: 100000,%-101000'), 'bowl diagnostic')
 
 -- Blizzard rolls in: exposed runs close, the easy run and the player's closure don't change.
 game.weather, game.temperature = 3, -6
