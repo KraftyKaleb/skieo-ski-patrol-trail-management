@@ -93,13 +93,72 @@ assert(Rules.decide(expert, ctx({now = 1.5, weather = {weather = 1, new_snow_cm 
 assert(Rules.decide(expert, ctx({now = 1.9, weather = {weather = 1, new_snow_cm = 0}}), mem) == 'open')
 expert.disabled = false
 
--- Thin cover with hysteresis.
+-- Thin cover: a stretch of at least thin_stretch_m (20 m) without a skiable lane, with hysteresis.
 local run = {disabled = false, pitch_deg = 10}
 mem = Rules.new_memory()
-assert(Rules.decide(run, ctx({now = 0, cover = 30}), mem) == nil)
-assert(Rules.decide(run, ctx({now = 0, cover = 18}), mem) == 'close'); run.disabled = true
-assert(Rules.decide(run, ctx({now = 1, cover = 30}), mem) == nil, 'between thresholds stays closed')
-assert(Rules.decide(run, ctx({now = 2, cover = 36}), mem) == 'open'); run.disabled = false
+local function snow(thin_m, open_m) return {cover = 18, thin_m = thin_m, thin_from = 100, thin_to = 100 + thin_m, open_m = open_m} end
+assert(Rules.decide(run, ctx({now = 0, snow = snow(0, 30)}), mem) == nil, 'nothing below the close depth')
+assert(Rules.decide(run, ctx({now = 0, snow = snow(10, 30)}), mem) == nil, 'a 10 m thin spot does not close')
+local action, message = Rules.decide(run, ctx({now = 0, snow = snow(20, 30)}), mem)
+assert(action == 'close' and message:find('from 100 m to 120 m', 1, true), 'a 20 m thin stretch closes: ' .. tostring(message)); run.disabled = true
+assert(Rules.decide(run, ctx({now = 1, snow = snow(0, 25)}), mem) == nil, 'still 25 m below the reopen depth: stays closed')
+assert(Rules.decide(run, ctx({now = 1.5, snow = nil}), mem) == nil, 'no reading: held')
+assert(Rules.decide(run, ctx({now = 3, snow = nil}), mem) == nil, 'no reading for 1.5 h: still held')
+assert(Rules.decide(run, ctx({now = 3.6, snow = nil}), mem) == 'open', 'no reading for 2 h: let go'); run.disabled = false
+mem = Rules.new_memory()
+assert(Rules.decide(run, ctx({now = 0, snow = snow(40, 40)}), mem) == 'close'); run.disabled = true
+assert(Rules.decide(run, ctx({now = 0.5, snow = nil}), mem) == nil, 'reading drops out')
+assert(Rules.decide(run, ctx({now = 1, snow = snow(0, 10)}), mem) == 'open', 'deep again: reopens at once'); run.disabled = false
+
+-- Cross-sections across the run's own width.
+do
+    local function wp(x, w) return {x = x * 100, y = 0, z = 0, w = w and w * 100} end
+    -- A 100 m run, 20 m wide at the top and 10 m at the bottom (polyline carries the width).
+    local wline = Rules.polyline({{{x = 0, y = 0, z = 0}, {x = 5000, y = 0, z = 0}, {x = 10000, y = 0, z = 0}, w0 = 2000, w1 = 1000}}, 500)
+    assert(wline[1].w == 2000 and wline[#wline].w == 1000, 'polyline carries the corridor width')
+    local pts = Rules.sample_points(wline, 10, 128, {lanes = 5, edge_cm = 300})
+    assert(#pts == 11 * 5, 'a cross-section every 10 m, 5 points across: ' .. #pts)
+    assert(pts[1].lane == 1 and pts[1].offset == -900 and pts[5].offset == 900, 'spread over 90 % of 20 m')
+    assert(pts[1].y == 900 and pts[5].y == -900, 'left is to the left of the way down (+y here)')
+    assert(math.abs(pts[#pts].offset - 450) < 1e-6 and pts[#pts].along == 10000, 'narrower at the bottom')
+    local fallback = Rules.sample_points(Rules.polyline({{p(0, 0), p(50, 0), p(100, 0)}}, 500), 10, 128, {lanes = 5, edge_cm = 300})
+    assert(#fallback == 11 * 3 and fallback[1].offset == -300, 'no width: the line and 3 m either side')
+
+    -- Best lane: neighbouring points at least 5 m apart; a gap in the readings splits the cross-section.
+    local function cells(list, spacing)
+        local out = {}
+        for i, d in ipairs(list) do out[i] = {offset = (i - 1) * spacing, depth = d} end
+        return out
+    end
+    assert(Rules.best_lane(cells({10, 60, 60, 60, 10}, 450), 500) == 60, 'thin edges do not count')
+    assert(Rules.best_lane(cells({60, 10, 60, 10, 60}, 450), 500) == 10, 'no 5 m lane without a thin point')
+    assert(Rules.best_lane(cells({24, 51, 51}, 300), 500) == 51, 'Cloud Walk: the dug-out spot beside the line')
+    assert(Rules.best_lane(cells({60, nil, 60, 70, nil}, 450), 500) == 60, 'unread points split the lanes')
+    assert(Rules.best_lane(cells({40, 50}, 100), 500) == 40, 'narrower than a lane: the whole width counts')
+    assert(Rules.best_lane(cells({nil, nil}, 100), 500) == nil, 'nothing read')
+
+    -- Stations and stretches: 11 cross-sections 10 m apart, thin at 40-50 m.
+    local rows = {}
+    for i, pt in ipairs(pts) do
+        local thin = pt.along >= 4000 and pt.along <= 5000
+        rows[i] = {total = thin and 15 or 60}
+    end
+    rows[1] = {total = 5}                       -- a dug-out spot at the top left: not a closure
+    local stations = Rules.stations(pts, rows, 500)
+    assert(#stations == 11 and stations[1].total == 60 and stations[1].thinnest == 5, 'best lane per cross-section')
+    assert(stations[5].total == 15 and stations[6].total == 15, 'thin cross-sections')
+    local length, from, to = Rules.thin_stretch(stations, 25)
+    assert(math.abs(length - 20) < 1e-6 and math.abs(from - 35) < 1e-6 and math.abs(to - 55) < 1e-6, 'two thin cross-sections = 20 m: ' .. length)
+    local s = Rules.snow(stations, cfg)
+    assert(s and s.cover == 15 and math.abs(s.thin_m - 20) < 1e-6 and math.abs(s.open_m - 20) < 1e-6, 'snow summary')
+    rows[(6 - 1) * 5 + 3] = false               -- one point of a thin cross-section not read: still thin
+    assert(math.abs(Rules.thin_stretch(Rules.stations(pts, rows, 500), 25) - 20) < 1e-6, 'one unread point')
+    for i = 1, 40 do rows[i] = false end        -- 8 of 11 cross-sections unread
+    assert(Rules.snow(Rules.stations(pts, rows, 500), cfg) == nil, 'too few readings: unknown')
+    -- One thin cross-section at the very top: 5 m.
+    local top = {{along = 0, total = 10}, {along = 1000, total = 60}, {along = 2000, total = 60}}
+    assert(math.abs(Rules.thin_stretch(top, 25) - 5) < 1e-6, 'thin at the top only')
+end
 
 -- Grooming closes while the snowcat works, but not forever.
 mem = Rules.new_memory()

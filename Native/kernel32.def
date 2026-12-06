@@ -9,3 +9,6 @@ ReadFile
 WriteFile
 CloseHandle
 DeleteFileW
+GetProcessHeap
+HeapAlloc
+HeapFree

@@ -48,6 +48,23 @@ int main(int argc, char **argv) {
     CHECK(out[1][0] == 1 && out[1][1] == 100, "tile 1");
     CHECK(out[2][0] == 1 && out[2][1] == 0 && out[2][2] == 20, "bare tile 3 reads 0 cm packed: %g", out[2][1]);
     CHECK(out[0][3] == 200, "cell size %g", out[0][3]);
+    /* 1b. a big batch across tiles reads the same as one point at a time (the last-tile shortcut) */
+    {
+        static double many[SNOW_MAX_SAMPLES * 2];
+        static float batch[SNOW_MAX_SAMPLES][4];
+        for (int i = 0; i < SNOW_MAX_SAMPLES; i++) {
+            many[i * 2] = (i * 977) % 25600; many[i * 2 + 1] = (i * 389 + (i % 7) * 5000) % 25600;
+        }
+        e = sample_snow(f.cache, 0xC1A55, many, SNOW_MAX_SAMPLES, batch);
+        CHECK(!e, "big batch error %s", e ? e : "");
+        int same = 1;
+        for (int i = 0; i < SNOW_MAX_SAMPLES; i++) {
+            float one[1][4];
+            sample_snow(f.cache, 0xC1A55, many + i * 2, 1, one);
+            for (int k = 0; k < 4; k++) if (one[0][k] != batch[i][k]) same = 0;
+        }
+        CHECK(same, "batch of %d matches single reads", SNOW_MAX_SAMPLES);
+    }
     /* 2. refusals */
     double outside[2] = {-5, 10}; e = sample_snow(f.cache, 0xC1A55, outside, 1, out);
     CHECK(!e && out[0][0] == 0, "outside the map is not ready");

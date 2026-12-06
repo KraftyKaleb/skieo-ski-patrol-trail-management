@@ -4,8 +4,9 @@
 //   package.loadlib(<mod>\Native\PatrolSnow.dll, "patrol_snow")()
 // It takes no arguments and returns nothing; the job and the answer go through three small files in
 // %LOCALAPPDATA%, named like the mod's other saved files: Ski-E-O-Mod-<mod folder>-snow.job / .bin / .status.
-//   .job    "SKSN", u32 2, u64 SnowStateCache address, u64 its class address, u32 count (1..64), u32 0,
-//           then count x (f64 x, f64 y)   - world position in cm
+//   .job    "SKSN", u32 version, u64 SnowStateCache address, u64 its class address, u32 count, u32 0,
+//           then count x (f64 x, f64 y)   - world position in cm. Version 2: count 1..64; version 3: 1..1024.
+//           Every call costs a few file operations whatever the count, so the patrol sends big batches.
 //   .bin    per point 4 x f32: ready (1 or 0), packed cm, fresh cm, cell size cm
 //   .status one line: "ok" or why the sampler is off (it is written when it changes)
 // It only READS the game's memory, only on the game thread, and only after four exact fingerprints of the
@@ -16,11 +17,10 @@
 //
 // Build (from this folder; the same recipe as the other SkiEO mods' DLLs):
 //   clang --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin
-//         -mno-stack-arg-probe -c patrol_snow.c
+//         -mno-stack-arg-probe -c patrol_snow.c -o patrol_snow.obj
 //   llvm-dlltool -m i386:x86-64 -d kernel32.def -l kernel32.lib
 //   lld-link /dll /nodefaultlib /entry:DllMain /out:PatrolSnow.dll patrol_snow.obj kernel32.lib
 #include "patrol_snow_core.h"
-#include "patrol_snow_layouts.h"
 
 typedef unsigned short wch;
 typedef unsigned int u32;
@@ -59,29 +59,9 @@ void *memcpy(void *d, const void *s, size_t n) {
     volatile uint8_t *p = d; const uint8_t *q = s; while (n--) *p++ = *q++; return d;
 }
 
-// 1 when [p, p+n) is committed, readable memory (not a guard page).
-static int readable(const void *p, size_t n) {
-    if (!p) return 0;
-    if (!n) return 1;
-    const uint8_t *cur = p;
-    size_t left = n;
-    while (left) {
-        MBI m;
-        if (VirtualQuery(cur, &m, sizeof(m)) < sizeof(m)) return 0;
-        if (m.State != 0x1000) return 0;                                   // MEM_COMMIT
-        if (m.Protect & 0x101) return 0;                                   // PAGE_NOACCESS, PAGE_GUARD
-        if (!(m.Protect & 0xEE)) return 0;                                 // some read right
-        size_t avail = (size_t)((const uint8_t *)m.BaseAddress + m.RegionSize - cur);
-        if (avail >= left) return 1;
-        cur += avail; left -= avail;
-    }
-    return 1;
-}
-
 #define BUF 1024
 static wch g_dir[BUF], g_id[260];                  // %LOCALAPPDATA%, the mod's folder name
 static int g_paths = -1;
-static int g_support = -1;                         // -1 not checked, 0 supported, else which routine failed
 static char g_status[96];
 static char g_written[96];
 
@@ -132,44 +112,14 @@ static void set_status(const char *text) {
     while (text[i] && i < (int)sizeof(g_status) - 2) { g_status[i] = text[i]; i++; }
     g_status[i] = 0;
 }
+#include "patrol_snow_win.h"
+
 static void flush_status(void) {
     int same = 1;
     for (int i = 0; i < (int)sizeof(g_status); i++) { if (g_status[i] != g_written[i]) { same = 0; break; } if (!g_status[i]) break; }
     if (same) return;
     int i = 0; while (g_status[i]) { g_written[i] = g_status[i]; i++; } g_written[i] = 0;
     put_file("snow.status", g_status, (u32)i);
-}
-
-// The game's code sections, scanned once for the four fingerprints.
-static int check_game(void) {
-    if (g_support >= 0) return g_support;
-    g_support = 99;
-    const uint8_t *exe = GetModuleHandleW(L"skieogame.exe");
-    if (!exe || !readable(exe, 0x1000)) { set_status("unsupported: game module not found"); return g_support; }
-    int32_t lfanew; ps_memcpy(&lfanew, exe + 0x3c, 4);
-    if (lfanew <= 0 || lfanew > 0x100000 || !readable(exe + lfanew, 0x108)) { set_status("unsupported: bad PE header"); return g_support; }
-    const uint8_t *nt = exe + lfanew;
-    uint16_t sections, optsize; uint32_t image;
-    ps_memcpy(&sections, nt + 6, 2); ps_memcpy(&optsize, nt + 20, 2); ps_memcpy(&image, nt + 24 + 56, 4);
-    if (!sections || sections > 96) { set_status("unsupported: bad PE header"); return g_support; }
-    const uint8_t *table = nt + 24 + optsize;
-    if (!readable(table, (size_t)sections * 40)) { set_status("unsupported: bad PE header"); return g_support; }
-    const uint8_t *ranges[32]; size_t sizes[32]; unsigned count = 0;
-    for (unsigned i = 0; i < sections && count < 32; i++) {
-        const uint8_t *s = table + i * 40;
-        uint32_t vsize, va, flags;
-        ps_memcpy(&vsize, s + 8, 4); ps_memcpy(&va, s + 12, 4); ps_memcpy(&flags, s + 36, 4);
-        if (!(flags & 0x20000000)) continue;                               // not executable
-        if (va > image || vsize > image - va || !readable(exe + va, vsize)) continue;
-        ranges[count] = exe + va; sizes[count] = vsize; count++;
-    }
-    if (layouts_supported(layouts, 4, ranges, sizes, count)) {
-        set_status("unsupported: this game build's snow cache layout is not recognised");
-        return g_support = 98;
-    }
-    g_support = 0;
-    set_status("ok");
-    return 0;
 }
 
 __declspec(dllexport) int patrol_snow(void *lua_state) {
@@ -192,7 +142,8 @@ __declspec(dllexport) int patrol_snow(void *lua_state) {
     if (ok) {
         ps_memcpy(&version, payload + 4, 4); ps_memcpy(&owner, payload + 8, 8); ps_memcpy(&cls, payload + 16, 8);
         ps_memcpy(&declared, payload + 24, 4); ps_memcpy(&reserved, payload + 28, 4);
-        ok = !ps_memcmp(payload, "SKSN", 4) && version == 2 && declared >= 1 && declared <= SNOW_MAX_SAMPLES
+        unsigned most = version == 2 ? 64 : SNOW_MAX_SAMPLES;
+        ok = !ps_memcmp(payload, "SKSN", 4) && (version == 2 || version == 3) && declared >= 1 && declared <= most
             && !reserved && got == 32 + declared * 16 && owner && cls;
         count = declared;
     }

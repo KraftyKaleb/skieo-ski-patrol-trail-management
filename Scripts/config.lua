@@ -15,6 +15,14 @@ return {
     -- Thin cover: close below, reopen at or above (cm).
     -- thin_close_cm = 25,
     -- thin_open_cm = 35,
+    -- ...for a stretch at least this long (m) with no 5 m lane that deep.
+    -- thin_stretch_m = 20,
+    -- snow_lane_m = 5,
+    -- false: read only the first segment of each run (if reading the others ever causes trouble).
+    -- read_all_segments = true,
+
+    -- Snow reading between checks with the C++ reader (ms every other frame, 0 = only in checks).
+    -- snow_ms_per_frame = 1.5,
 
     -- grooming = true,
     -- cold_close_c = -30,

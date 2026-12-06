@@ -1,0 +1,15 @@
+LIBRARY UE4SS.dll
+EXPORTS
+??0CppUserModBase@RC@@QEAA@XZ
+??1CppUserModBase@RC@@UEAA@XZ
+?register_on_lua_start@CppUserModBase@RC@@IEAAXP6AXPEAV12@AEAVLua@LuaMadeSimple@2@11PEAV342@@Z@Z
+?register_function@Lua@LuaMadeSimple@RC@@QEBAXAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBQ6AHAEBV123@@Z@Z
+?get_stack_size@Lua@LuaMadeSimple@RC@@QEBAHXZ
+?get_integer@Lua@LuaMadeSimple@RC@@QEBA_JH@Z
+?is_string@Lua@LuaMadeSimple@RC@@QEBA_NH@Z
+?get_string@Lua@LuaMadeSimple@RC@@QEBA?AV?$basic_string_view@DU?$char_traits@D@std@@@std@@H@Z
+?set_string@Lua@LuaMadeSimple@RC@@QEBAXPEBD_K@Z
+?set_nil@Lua@LuaMadeSimple@RC@@QEBAXXZ
+?set_bool@Lua@LuaMadeSimple@RC@@QEBAX_N@Z
+?SetRootSet@UObject@Unreal@RC@@QEAAXXZ
+?ClearRootSet@UObject@Unreal@RC@@QEAAXXZ
