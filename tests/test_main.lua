@@ -40,8 +40,12 @@ local grooming = object('GroomingSubsystem', {
 })
 local snow_cache = object('SnowStateCache', {})
 local snow_class = {IsValid = function() return true end, GetAddress = function() return 0x9000 end}
+-- Ground falling 30° toward +y (for the bowl).
+local terrain = {IsValid = function() return true end,
+    GetHeightAtLocation = function(_, w, p) return 300000 - p.Y * math.tan(math.rad(30)) end}
 StaticFindObject = function(path)
     if path:find('^/Script/UMG%.') then return {IsValid = function() return true end, umg = path:match('[^.]+$')} end
+    if path == '/Script/SkiResortSimulator.Default__TerrainUtils' then return terrain end
     assert(path == '/Script/SkiResortSimulator.SnowStateCache')
     return snow_class
 end
@@ -134,8 +138,14 @@ add_trail(4, 'Closed By Me', straight(0, 2300, 300, 250, 300)).bManuallyDisabled
 add_trail(5, 'Low Traverse', straight(0, 1600, 300, 40, 400))                     -- thin snow
 -- Never configured: the patrol must leave it alone (every condition is off by default).
 add_trail(6, 'Fresh Run', straight(0, 1600, 300, 40, 500))
+-- A bowl: a round open area 120 m across around (1000 m, -1000 m); its curve is a 20 m stub in the middle.
+add_trail(7, 'Big Bowl', {{StartPoint = v(1000, -1010, 2500), ControlPoint = v(1000, -1000, 2500),
+    Endpoint = v(1000, -990, 2495), CorridorWidth = 4000}}, {Shape = 1})
+local function in_bowl(p) return (p.X - 100000) ^ 2 + (p.Y + 100000) ^ 2 <= 6000 ^ 2 end
 local calls = {}
 local trail_map = object('TrailMapSubsystem', {
+    -- Only the bowl answers (the runs leave every point to the snow reader, as before).
+    IsPositionInCorridor = function(_, p, id) if id == 7 then return in_bowl(p) end return nil end,
     RegisteredTrails = {ForEach = function(_, fn)
         local ids = {}
         for id in pairs(trails) do ids[#ids + 1] = id end
@@ -242,6 +252,7 @@ do
     for _, key in ipairs({'1@0,0', '2@0,100', '3@0,200', '4@0,300', '5@0,400'}) do
         f:write(key, '\t\tavalanche,cold,grooming,storm,thin_cover\n')
     end
+    f:write('7@1000,-1010\t\tthin_cover\n')
     f:close()
 end
 local Patrol = start()
@@ -258,6 +269,25 @@ assert(jobs >= 5, 'snow sampled through the loader DLL')
 assert(#Patrol.runs['1@0,0'].trail.curves == 4, 'every segment read')
 local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
+
+-- The bowl is surveyed over its whole area, not read at one point on its curve.
+local bowl = Patrol.runs['7@1000,-1010']
+assert(bowl and bowl.bowl and not bowl.survey, 'bowl surveyed')
+assert(#bowl.samples > 150, 'a grid of snow points over the bowl, got ' .. #bowl.samples)
+assert(logged('"Big Bowl" is a bowl: 13 cross%-sections down 120 m'), 'survey logged')
+assert(math.abs(bowl.profile.pitch_deg - 30) < 1, 'bowl pitch from the ground: ' .. bowl.profile.pitch_deg)
+assert(bowl.cover == 120 and not closed(7), 'deep bowl stays open')
+-- A thin band 30 m deep right across the bowl closes it; a 5 m gully of good snow through it keeps it open.
+local deep = snow_depth
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 and math.abs(x - 100000) > 200 then return 15 end return deep(x, y) end
+for _ = 1, 50 do pump(1, 0.01) end     -- (deep cover is read again after three refreshes)
+assert(not closed(7), 'a skiable lane through the thin band keeps the bowl open')
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 then return 15 end return deep(x, y) end
+for _ = 1, 50 do pump(1, 0.01) end
+assert(closed(7) and logged('"Big Bowl" closed: thin snow'), 'thin band right across closes the bowl')
+snow_depth = deep
+for _ = 1, 16 do pump(1, 0.1) end
+assert(not closed(7), 'bowl reopens once covered')
 
 -- Blizzard rolls in: exposed runs close, the easy run and the player's closure don't change.
 game.weather, game.temperature = 3, -6

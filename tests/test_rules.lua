@@ -227,3 +227,39 @@ do
     local a = Rules.decide(run, ctx({now = 0, temperature = -40, allowed = {cold = true}}), m)
     assert(a == 'close', 'cold switched on closes')
 end
+
+-- Bowls: an area surveyed with the game's inside/outside answers instead of one point on the curve.
+do
+-- A round bowl 120 m across centred at (1000 m, 0), ground falling toward +y at 30 degrees; the bowl's curve is a
+-- stub in the middle with a 40 m width.
+local cx, cy, R = 100000, 0, 6000
+local function inside(x, y) return (x - cx) ^ 2 + (y - cy) ^ 2 <= R * R end
+local function height(x, y) return 50000 - y * math.tan(math.rad(30)) end
+local curves = {{{x = cx, y = cy - 100, z = 50000}, {x = cx, y = cy, z = 50000}, {x = cx, y = cy + 100, z = 49900}, w0 = 4000, w1 = 4000}}
+local job = Rules.bowl_survey(curves, {spacing_m = 10, lane_m = 5})
+local n = 0
+while not Rules.bowl_step(job, {inside = inside, height = height}) do n = n + 1 end
+assert(#job.rows == 13 and #job.samples > 150 and job.questions < 1500, 'bowl grid')
+assert(math.abs(job.uy - 1) < 0.01, 'fall line along +y')
+local profile = Rules.profile(job.line, 20)
+assert(math.abs(profile.length_m - 120) < 1 and math.abs(profile.pitch_deg - 30) < 0.5, 'bowl profile')
+-- Snow: deep everywhere except a thin band 30 m deep across the middle
+local rows = {}
+for i, p in ipairs(job.samples) do rows[i] = p.inside == false and false or {total = (math.abs(p.y - cy) < 1500) and 10 or 80} end
+local st = Rules.stations(job.samples, rows, 500)
+local snow = Rules.snow(st, Rules.config({}))
+assert(snow.cover == 10 and math.abs(snow.thin_m - 30) < 0.5, 'thin band across the bowl')
+-- Thin band but with a 5 m gully of good snow at x = cx: stays open
+for i, p in ipairs(job.samples) do rows[i] = {total = (math.abs(p.y - cy) < 1500 and math.abs(p.x - cx) > 100) and 10 or 80} end
+snow = Rules.snow(Rules.stations(job.samples, rows, 500), Rules.config({}))
+assert(snow.thin_m == 0, 'a 5 m lane of good snow through the band')
+-- No answers at all: fallback disc of the width
+local job2 = Rules.bowl_survey(curves, {})
+while not Rules.bowl_step(job2, {}) do end
+assert(#job2.rows == 5 and not job2.definite, 'no answers: the width around the middle')
+-- Big bowl beyond first area (grows)
+R = 25000
+local job3 = Rules.bowl_survey(curves, {})
+while not Rules.bowl_step(job3, {inside = inside, height = height}) do end
+assert(#job3.rows == 51 and job3.imax - job3.imin >= 50, 'the area grows to a big bowl')
+end

@@ -145,6 +145,22 @@ function Native.in_corridor(id, x, y, z)
     return inside and true or false
 end
 
+-- Ground height (cm) at a position, from the game's TerrainUtils; nil if it can't say. Used for bowls.
+local terrain
+function Native.height(x, y)
+    if not valid(terrain) then
+        local ok, found = pcall(StaticFindObject, '/Script/SkiResortSimulator.Default__TerrainUtils')
+        if not ok or not valid(found) then return nil end
+        terrain = found
+    end
+    local w = world()
+    if not w then return nil end
+    local ok, z = pcall(function() return terrain:GetHeightAtLocation(w, {X = x, Y = y}) end)
+    z = ok and tonumber(z) or nil
+    if z and (z ~= z or math.abs(z) > 1e9) then z = nil end
+    return z
+end
+
 -- The patrol's copy of each trail, kept between checks. Reading a trail out of the game is slow, so a check only
 -- reads a slice of them in full (name, geometry, open/closed switch); the rest come from this copy until their turn.
 local known = {}
@@ -210,10 +226,12 @@ function Native.trails(limit, all_segments)
             -- first segment of each run.
             -- Optional: the native difficulty enum, if the struct exposes it.
             pcall(function() copy.difficulty = tonumber(unwrap(info.Difficulty)) end)
+            -- The trail's shape: 0 a run along its curves, 1 a bowl (an open area; see Rules.bowl_survey).
+            pcall(function() copy.shape = tonumber(unwrap(info.Shape)) end)
             if copy.disabled == nil or #copy.curves == 0 then return end
             if trail then
                 -- A closure the patrol made itself since the last read stays until the game says otherwise.
-                trail.name, trail.disabled, trail.curves, trail.difficulty = copy.name, copy.disabled, copy.curves, copy.difficulty
+                trail.name, trail.disabled, trail.curves, trail.difficulty, trail.shape = copy.name, copy.disabled, copy.curves, copy.difficulty, copy.shape
             else
                 trail = copy
                 known[id] = trail

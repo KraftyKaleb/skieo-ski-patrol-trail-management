@@ -424,6 +424,237 @@ function Rules.cover(samples, percentile)
 end
 
 ------------------------------------------------------------------------
+-- Bowls (wide open areas instead of a line)
+------------------------------------------------------------------------
+
+-- A bowl's curve doesn't trace where people ski, so its snow can't be read along it. Instead the game is asked
+-- which points of a grid are inside the bowl (IsPositionInCorridor), and the grid becomes cross-sections every
+-- `spacing_m` down the fall line with a point every `lane_m` across, exactly like a run's. The same rules then
+-- apply: a cross-section is skiable when some lane across it has enough snow, and the bowl closes only when
+-- unskiable cross-sections run on for thin_stretch_m.
+--
+-- Rules.bowl_survey(curves, opts) starts a survey; Rules.bowl_step(job, ask) does one question to the game
+-- (ask.inside(x, y) -> true / false / nil, ask.height(x, y) -> z or nil) and returns true once the survey is
+-- done. Then job.samples are the snow points (as Rules.sample_points makes them, already marked inside or
+-- outside) and job.line the bowl's fall line with heights (for its length, drop and pitch).
+Rules.BOWL = {
+    min_radius_m = 50,      -- the first area looked at reaches at least this far from the bowl's curve
+    grow_m = 50,            -- an edge of the area that still has bowl on it moves out this far, and is asked again
+    max_extent_m = 1500,    -- however far a bowl seems to go, it is never looked at past this, either way
+    max_questions = 30000,  -- ...nor with more questions than this (about 3 s of game calls in all, spread out)
+    max_stations = 160,
+}
+
+function Rules.bowl_survey(curves, opts)
+    opts = opts or {}
+    local B = Rules.BOWL
+    local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
+    local high, low, width = nil, nil, 0
+    for _, c in ipairs(curves or {}) do
+        for _, q in ipairs({c[1], c[2], c[3]}) do
+            if q and finite(q.x) and finite(q.y) then
+                minx, maxx, miny, maxy = math.min(minx, q.x), math.max(maxx, q.x), math.min(miny, q.y), math.max(maxy, q.y)
+                if c[2] ~= q then           -- the control point is off the curve: not for the fall line
+                    if not high or (q.z or 0) > (high.z or 0) then high = q end
+                    if not low or (q.z or 0) < (low.z or 0) then low = q end
+                end
+            end
+        end
+        for _, w in ipairs({c.w0, c.w1}) do if finite(w) and w > width then width = w end end
+    end
+    if minx == math.huge then return nil end
+    local cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
+    local half_diag = math.sqrt((maxx - minx) ^ 2 + (maxy - miny) ^ 2) / 2
+    local radius = math.max(B.min_radius_m * 100, half_diag + width / 2)
+    return {
+        phase = 'fall', cx = cx, cy = cy, cz = high and high.z or 0, radius = radius, width = width,
+        high = high, low = low, spacing = (opts.spacing_m or 10) * 100, lane = math.max(100, (opts.lane_m or 5) * 100),
+        fall = {}, questions = 0, known = {}, definite = false,
+    }
+end
+
+local function bowl_at(job, i, j)
+    local s, t = i * job.spacing, j * job.lane
+    return job.cx + job.ux * s + job.vx * t, job.cy + job.uy * s + job.vy * t
+end
+
+local function bowl_cells(job)
+    job.queue = {}
+    for i = job.imin, job.imax do
+        local row = job.known[i]
+        if not row then row = {}; job.known[i] = row end
+        for j = job.jmin, job.jmax do
+            if row[j] == nil then job.queue[#job.queue + 1] = {i, j} end
+        end
+    end
+    job.qpos = 1
+end
+
+local function bowl_frame(job)
+    -- Downhill is where the ground falls fastest across the first area; without heights, from the curve's high
+    -- end to its low end; failing both, along x.
+    local f, r = job.fall, job.radius / 2
+    local ux, uy
+    if f[1] and f[2] and f[3] and f[4] then
+        local gx, gy = (f[2] - f[1]) / (2 * r), (f[4] - f[3]) / (2 * r)
+        local g = math.sqrt(gx * gx + gy * gy)
+        if g > 0.01 then ux, uy = -gx / g, -gy / g end
+    end
+    if not ux and job.high and job.low then
+        local dx, dy = job.low.x - job.high.x, job.low.y - job.high.y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d > 1000 then ux, uy = dx / d, dy / d end
+    end
+    if not ux then ux, uy = 1, 0 end
+    -- v is to the right of the way down (as offsets on a run: negative = left).
+    job.ux, job.uy, job.vx, job.vy = ux, uy, -uy, ux
+    local ni, nj = math.ceil(job.radius / job.spacing), math.ceil(job.radius / job.lane)
+    job.imin, job.imax, job.jmin, job.jmax = -ni, ni, -nj, nj
+    job.phase = 'area'
+    bowl_cells(job)
+end
+
+local function bowl_grow(job)
+    -- An edge of the area with bowl on it moves out, unless the area is as big as it may get.
+    local B = Rules.BOWL
+    local max_i, max_j = math.floor(B.max_extent_m * 100 / job.spacing), math.floor(B.max_extent_m * 100 / job.lane)
+    local gi, gj = math.ceil(B.grow_m * 100 / job.spacing), math.ceil(B.grow_m * 100 / job.lane)
+    local grew = false
+    local function edge(fixed_i, i_or_j)
+        if fixed_i then
+            local row = job.known[i_or_j] or {}
+            for j = job.jmin, job.jmax do if row[j] == true then return true end end
+        else
+            for i = job.imin, job.imax do if (job.known[i] or {})[i_or_j] == true then return true end end
+        end
+        return false
+    end
+    if job.imax - job.imin < max_i then
+        if edge(true, job.imin) then job.imin = job.imin - gi; grew = true end
+        if edge(true, job.imax) then job.imax = job.imax + gi; grew = true end
+    end
+    if job.jmax - job.jmin < max_j then
+        if edge(false, job.jmin) then job.jmin = job.jmin - gj; grew = true end
+        if edge(false, job.jmax) then job.jmax = job.jmax + gj; grew = true end
+    end
+    return grew
+end
+
+local function bowl_rows(job)
+    -- Rows with bowl on them, top to bottom, each from its first to its last point inside. A point the game
+    -- couldn't place counts as inside, as on a run, as long as it placed others.
+    local rows = {}
+    for i = job.imin, job.imax do
+        local row, first, last = job.known[i] or {}, nil, nil
+        for j = job.jmin, job.jmax do
+            local v = row[j]
+            if v == true or (v == 'unknown' and job.definite) then
+                first = first or j
+                last = j
+            end
+        end
+        if first then rows[#rows + 1] = {i = i, first = first, last = last} end
+    end
+    job.fallback = #rows == 0 or nil
+    if #rows == 0 then
+        -- The game never said a point is inside: the area the curve's width covers, around its middle.
+        local r = job.width > 0 and job.width / 2 or 0
+        local n = math.floor(r / job.lane)
+        local ni = math.floor(r / job.spacing)
+        for i = -ni, ni do
+            local across = math.floor(math.sqrt(math.max(0, r * r - (i * job.spacing) ^ 2)) / job.lane)
+            across = math.min(across, n)
+            rows[#rows + 1] = {i = i, first = -across, last = across, assumed = true}
+        end
+    end
+    if #rows > Rules.BOWL.max_stations then
+        local kept = {}
+        for k = 1, Rules.BOWL.max_stations do
+            kept[k] = rows[1 + math.floor((k - 1) * (#rows - 1) / (Rules.BOWL.max_stations - 1) + 0.5)]
+        end
+        rows = kept
+    end
+    return rows
+end
+
+local function bowl_finish(job)
+    local rows = job.rows
+    local samples, line = {}, {}
+    local top_i = rows[1] and rows[1].i or 0
+    for k, r in ipairs(rows) do
+        local mid = (r.first + r.last) / 2
+        local mx, my = bowl_at(job, r.i, mid)
+        local z = r.z or job.cz
+        line[k] = {x = mx, y = my, z = z}
+        local row = job.known[r.i] or {}
+        local width = (r.last - r.first + 1) * job.lane
+        for j = r.first, r.last do
+            local x, y = bowl_at(job, r.i, j)
+            local v = row[j]
+            local inside = r.assumed and 'assumed' or (v == true and true or (v == false and false or 'unknown'))
+            local off = j * job.lane
+            samples[#samples + 1] = {x = x, y = y, z = z, station = k, lane = j - r.first + 1, offset = off,
+                side = off < 0 and -1 or (off > 0 and 1 or 0), along = (r.i - top_i) * job.spacing, width = width,
+                inside = inside}
+        end
+    end
+    job.samples, job.line = samples, line
+    job.phase = 'done'
+end
+
+function Rules.bowl_step(job, ask)
+    if job.phase == 'done' then return true end
+    local B = Rules.BOWL
+    if job.phase == 'fall' then
+        local r = job.radius / 2
+        local spots = {{job.cx - r, job.cy}, {job.cx + r, job.cy}, {job.cx, job.cy - r}, {job.cx, job.cy + r}}
+        local n = #job.fall + 1
+        if n <= 4 then
+            local z = ask.height and ask.height(spots[n][1], spots[n][2])
+            job.fall[n] = finite(z) and z or false
+            job.questions = job.questions + 1
+            if n < 4 then return false end
+        end
+        bowl_frame(job)
+        return false
+    end
+    if job.phase == 'area' then
+        if job.questions >= B.max_questions then job.queue = {} end
+        local cell = job.queue[job.qpos]
+        if cell then
+            job.qpos = job.qpos + 1
+            local x, y = bowl_at(job, cell[1], cell[2])
+            local answer = ask.inside and ask.inside(x, y)
+            job.questions = job.questions + 1
+            if answer == nil then answer = 'unknown' else answer = answer and true or false end
+            if answer ~= 'unknown' then job.definite = true end
+            job.known[cell[1]][cell[2]] = answer
+            return false
+        end
+        if job.questions < B.max_questions and bowl_grow(job) then bowl_cells(job); return false end
+        job.rows = bowl_rows(job)
+        job.phase = 'heights'
+        job.hpos = 1
+        return false
+    end
+    if job.phase == 'heights' then
+        -- The height of each cross-section's middle, for the bowl's pitch and the snow map's dots.
+        local r = job.rows[job.hpos]
+        if r and job.questions < B.max_questions + #job.rows then
+            local x, y = bowl_at(job, r.i, (r.first + r.last) / 2)
+            local z = ask.height and ask.height(x, y)
+            job.questions = job.questions + 1
+            if finite(z) then r.z = z end
+            job.hpos = job.hpos + 1
+            return false
+        end
+        bowl_finish(job)
+        return true
+    end
+    return true
+end
+
+------------------------------------------------------------------------
 -- Weather history and avalanche danger
 ------------------------------------------------------------------------
 
