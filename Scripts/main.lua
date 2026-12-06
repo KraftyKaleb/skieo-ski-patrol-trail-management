@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.1'
+local VERSION = '0.3.2'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -356,13 +356,6 @@ local function advance_surveys(budget_ms)
         log(string.format('%s is a bowl: %d cross-sections down %.0f m, up to %.0f m across, %d snow points (%d questions to the game%s)',
             name_of(run), #job.rows, run.profile.length_m, widest / 100, #job.samples, job.questions,
             job.fallback and "; the game didn't say where the bowl is, so its width around its middle is used" or ''))
-        if job.fallback and not Patrol.described_bowl then
-            -- Diagnostic: where does the game keep this bowl's area? Logged once a session.
-            Patrol.described_bowl = true
-            log(string.format('%s as the game keeps it (centre of the survey %.0f, %.0f; first inside answer: none):',
-                name_of(run), job.cx, job.cy))
-            for _, line in ipairs(Native.describe_trail(id)) do log(line) end
-        end
     end
     return used_ms()
 end
@@ -575,6 +568,19 @@ function Patrol.step()
     local flags = Patrol.flags
     Patrol.flags = {}
     if flags.snow_map and Patrol.clock and Patrol.runs then Patrol.snow_map() end
+    if flags.describe then
+        -- Diagnostic (`skipatrol bowls`): how the game describes trails, type information only.
+        log('How the game describes a trail (skipatrol bowls; names and kinds only, no values read):')
+        for _, line in ipairs(Native.describe_trail_type()) do log(line) end
+        for _, run in pairs(Patrol.runs or {}) do
+            if run.bowl then
+                local c = run.trail.curves[1]
+                log(string.format('  bowl %s: id %s, curve %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f, width %s to %s', name_of(run),
+                    tostring(run.trail.id), c[1].x, c[1].y, c[1].z, c[2].x, c[2].y, c[2].z, c[3].x, c[3].y, c[3].z,
+                    tostring(c.w0), tostring(c.w1)))
+            end
+        end
+    end
     if flags.reload then Patrol.load_config(); log('settings reloaded') end
     if flags.enable ~= nil and flags.enable ~= Patrol.enabled then
         Patrol.enabled = flags.enable
@@ -894,6 +900,7 @@ local function command(parameters)
     elseif word == 'off' then Patrol.flags.enable = false
     elseif word == 'reload' then Patrol.flags.reload = true
     elseif word == 'report' then Patrol.flags.report = true
+    elseif word == 'bowls' then Patrol.flags.describe = true; return true
     else return false end
     Patrol.flags.report = true
     return true

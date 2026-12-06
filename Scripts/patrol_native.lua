@@ -249,84 +249,93 @@ function Native.trails(limit, all_segments)
     return list, slots > 1
 end
 
--- Diagnostic (0.3.x): what the game keeps about one trail, as log lines: every field of its trail info with its
--- value where it is a plain number, text or vector, and the trail map's functions that look like they place a
--- point in an area. Read-only; every step is guarded. Used to find where a bowl's area is kept.
-function Native.describe_trail(id)
+-- Diagnostic (0.3.x): how the game describes a trail, as log lines, to find where a bowl's area is kept.
+-- Only the type information is read (names and kinds of fields, names and parameters of functions), never a
+-- field's value: 0.3.1 read the values of every field and crashed the game (UE4SS reads some kinds of field
+-- through a null pointer, which pcall can't catch, as with AdditionalCurves on CL8198).
+function Native.describe_trail_type()
     local lines = {}
     local function add(s) lines[#lines + 1] = s end
     local map = subsystem('TrailMapSubsystem')
     if not map then return {'no trail map'} end
-    local function show(v, depth)
-        depth = depth or 0
-        local t = type(v)
-        if t == 'number' or t == 'boolean' or t == 'string' or t == 'nil' then return tostring(v) end
-        local ok, text = pcall(function() return v:ToString() end)
-        if ok and type(text) == 'string' then return '"' .. text .. '"' end
-        local okx, x = pcall(function() return v.X end)
-        if okx and type(x) == 'number' then
-            local _, y = pcall(function() return v.Y end)
-            local _, z = pcall(function() return v.Z end)
-            return string.format('(%s, %s, %s)', tostring(x), tostring(y), tostring(z))
-        end
-        local okn, n = pcall(function() return #v end)
-        if okn and type(n) == 'number' and depth == 0 then
-            local items = {}
-            for i = 1, math.min(n, 12) do
-                local oki, item = pcall(function() return v[i] end)
-                items[#items + 1] = oki and show(unwrap(item), 1) or '?'
-            end
-            return string.format('array of %d: %s', n, table.concat(items, ' '))
-        end
-        local okg, inner = pcall(function() return v:get() end)
-        if okg and inner ~= v and depth < 2 then return show(inner, depth + 1) end
-        return t
+    local function name_of(o)
+        local ok, n = pcall(function() return o:GetFName():ToString() end)
+        return ok and n or '?'
     end
-    local ok, failure = pcall(function()
-        map.RegisteredTrails:ForEach(function(key, value)
-            if tonumber(unwrap(key)) ~= id then return end
-            local info = unwrap(value)
-            local okf, err = pcall(function()
-                info:GetStruct():ForEachProperty(function(prop)
-                    local name = prop:GetFName():ToString()
-                    local kind = '?'
-                    pcall(function() kind = prop:GetClass():GetFName():ToString() end)
-                    local okv, shown = pcall(function()
-                        local v = info[name]
-                        if kind == 'StructProperty' then
-                            -- One level into a struct: its own fields (a curve's points and widths).
-                            local parts = {}
-                            local oks = pcall(function()
-                                v:GetStruct():ForEachProperty(function(sub)
-                                    local sn = sub:GetFName():ToString()
-                                    local okw, sv = pcall(function() return show(unwrap(v[sn])) end)
-                                    parts[#parts + 1] = sn .. '=' .. (okw and sv or '?')
-                                end)
-                            end)
-                            if oks and #parts > 0 then return '{' .. table.concat(parts, ', ') .. '}' end
-                        end
-                        if kind == 'ArrayProperty' then
-                            local n = #v
-                            return 'array of ' .. tostring(n)
-                        end
-                        return show(unwrap(v))
-                    end)
-                    add(string.format('  %s (%s) = %s', name, kind, okv and shown or ('unreadable: ' .. tostring(shown))))
-                end)
+    local function kind_of(prop)
+        local ok, k = pcall(function() return prop:GetClass():GetFName():ToString() end)
+        return ok and k or '?'
+    end
+    local function describe(prop)
+        local kind = kind_of(prop)
+        local extra = ''
+        if kind == 'StructProperty' then
+            local ok, n = pcall(function() return name_of(prop:GetStruct()) end)
+            if ok then extra = ' ' .. n end
+        elseif kind == 'ArrayProperty' then
+            pcall(function()
+                local inner = prop:GetInner()
+                local ik = kind_of(inner)
+                extra = ' of ' .. ik
+                if ik == 'StructProperty' then extra = extra .. ' ' .. name_of(inner:GetStruct()) end
             end)
-            if not okf then add('  fields unreadable: ' .. tostring(err)) end
+        elseif kind == 'EnumProperty' or kind == 'ByteProperty' then
+            pcall(function() extra = ' ' .. name_of(prop:GetEnum()) end)
+        end
+        return name_of(prop) .. ' (' .. kind .. extra .. ')'
+    end
+    local function fields(struct, depth, prefix)
+        local list = {}
+        pcall(function()
+            struct:ForEachProperty(function(prop)
+                list[#list + 1] = describe(prop)
+                if depth > 0 and kind_of(prop) == 'StructProperty' then
+                    local ok, sub = pcall(function() return prop:GetStruct() end)
+                    if ok and sub then
+                        local inner = fields(sub, depth - 1)
+                        if #inner > 0 then list[#list] = list[#list] .. ' {' .. table.concat(inner, ', ') .. '}' end
+                    end
+                end
+            end)
+        end)
+        return list
+    end
+    -- The trail info struct, found from the map property's own type (no trail is read).
+    local found = false
+    pcall(function()
+        map:GetClass():ForEachProperty(function(prop)
+            if name_of(prop) == 'RegisteredTrails' then
+                found = true
+                add('  RegisteredTrails: ' .. describe(prop))
+                local ok, value = pcall(function() return prop:GetValueProp() end)
+                if ok and value then
+                    add('  trail info: ' .. describe(value))
+                    local okst, st = pcall(function() return value:GetStruct() end)
+                    if okst and st then
+                        for _, line in ipairs(fields(st, 1)) do add('    ' .. line) end
+                    end
+                else
+                    add('  (the map\'s value type is not readable: ' .. tostring(value) .. ')')
+                end
+            end
         end)
     end)
-    if not ok then add('trail unreadable: ' .. tostring(failure)) end
-    local names = {}
+    if not found then add('  RegisteredTrails not found on the trail map class') end
+    -- Every other field of the trail map and its functions, with their parameters.
+    local others = {}
+    pcall(function()
+        map:GetClass():ForEachProperty(function(prop)
+            if name_of(prop) ~= 'RegisteredTrails' then others[#others + 1] = describe(prop) end
+        end)
+    end)
+    add('  trail map fields: ' .. (#others > 0 and table.concat(others, ', ') or '(none)'))
     pcall(function()
         map:GetClass():ForEachFunction(function(fn)
-            local n = fn:GetFName():ToString()
-            if n:find('Bowl') or n:find('Area') or n:find('Corridor') or n:find('Position') or n:find('Polygon')
-                or n:find('Bound') or n:find('Inside') or n:find('Contain') or n:find('Shape') then names[#names + 1] = n end
+            local params = {}
+            pcall(function() fn:ForEachProperty(function(p) params[#params + 1] = describe(p) end) end)
+            add('  function ' .. name_of(fn) .. '(' .. table.concat(params, ', ') .. ')')
         end)
     end)
-    add('  trail map functions: ' .. (#names > 0 and table.concat(names, ', ') or '(none found)'))
     return lines
 end
 
