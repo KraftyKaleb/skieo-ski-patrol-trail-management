@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.0'
+local VERSION = '0.3.1'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -356,6 +356,13 @@ local function advance_surveys(budget_ms)
         log(string.format('%s is a bowl: %d cross-sections down %.0f m, up to %.0f m across, %d snow points (%d questions to the game%s)',
             name_of(run), #job.rows, run.profile.length_m, widest / 100, #job.samples, job.questions,
             job.fallback and "; the game didn't say where the bowl is, so its width around its middle is used" or ''))
+        if job.fallback and not Patrol.described_bowl then
+            -- Diagnostic: where does the game keep this bowl's area? Logged once a session.
+            Patrol.described_bowl = true
+            log(string.format('%s as the game keeps it (centre of the survey %.0f, %.0f; first inside answer: none):',
+                name_of(run), job.cx, job.cy))
+            for _, line in ipairs(Native.describe_trail(id)) do log(line) end
+        end
     end
     return used_ms()
 end

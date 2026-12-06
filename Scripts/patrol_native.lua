@@ -249,6 +249,87 @@ function Native.trails(limit, all_segments)
     return list, slots > 1
 end
 
+-- Diagnostic (0.3.x): what the game keeps about one trail, as log lines: every field of its trail info with its
+-- value where it is a plain number, text or vector, and the trail map's functions that look like they place a
+-- point in an area. Read-only; every step is guarded. Used to find where a bowl's area is kept.
+function Native.describe_trail(id)
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    local map = subsystem('TrailMapSubsystem')
+    if not map then return {'no trail map'} end
+    local function show(v, depth)
+        depth = depth or 0
+        local t = type(v)
+        if t == 'number' or t == 'boolean' or t == 'string' or t == 'nil' then return tostring(v) end
+        local ok, text = pcall(function() return v:ToString() end)
+        if ok and type(text) == 'string' then return '"' .. text .. '"' end
+        local okx, x = pcall(function() return v.X end)
+        if okx and type(x) == 'number' then
+            local _, y = pcall(function() return v.Y end)
+            local _, z = pcall(function() return v.Z end)
+            return string.format('(%s, %s, %s)', tostring(x), tostring(y), tostring(z))
+        end
+        local okn, n = pcall(function() return #v end)
+        if okn and type(n) == 'number' and depth == 0 then
+            local items = {}
+            for i = 1, math.min(n, 12) do
+                local oki, item = pcall(function() return v[i] end)
+                items[#items + 1] = oki and show(unwrap(item), 1) or '?'
+            end
+            return string.format('array of %d: %s', n, table.concat(items, ' '))
+        end
+        local okg, inner = pcall(function() return v:get() end)
+        if okg and inner ~= v and depth < 2 then return show(inner, depth + 1) end
+        return t
+    end
+    local ok, failure = pcall(function()
+        map.RegisteredTrails:ForEach(function(key, value)
+            if tonumber(unwrap(key)) ~= id then return end
+            local info = unwrap(value)
+            local okf, err = pcall(function()
+                info:GetStruct():ForEachProperty(function(prop)
+                    local name = prop:GetFName():ToString()
+                    local kind = '?'
+                    pcall(function() kind = prop:GetClass():GetFName():ToString() end)
+                    local okv, shown = pcall(function()
+                        local v = info[name]
+                        if kind == 'StructProperty' then
+                            -- One level into a struct: its own fields (a curve's points and widths).
+                            local parts = {}
+                            local oks = pcall(function()
+                                v:GetStruct():ForEachProperty(function(sub)
+                                    local sn = sub:GetFName():ToString()
+                                    local okw, sv = pcall(function() return show(unwrap(v[sn])) end)
+                                    parts[#parts + 1] = sn .. '=' .. (okw and sv or '?')
+                                end)
+                            end)
+                            if oks and #parts > 0 then return '{' .. table.concat(parts, ', ') .. '}' end
+                        end
+                        if kind == 'ArrayProperty' then
+                            local n = #v
+                            return 'array of ' .. tostring(n)
+                        end
+                        return show(unwrap(v))
+                    end)
+                    add(string.format('  %s (%s) = %s', name, kind, okv and shown or ('unreadable: ' .. tostring(shown))))
+                end)
+            end)
+            if not okf then add('  fields unreadable: ' .. tostring(err)) end
+        end)
+    end)
+    if not ok then add('trail unreadable: ' .. tostring(failure)) end
+    local names = {}
+    pcall(function()
+        map:GetClass():ForEachFunction(function(fn)
+            local n = fn:GetFName():ToString()
+            if n:find('Bowl') or n:find('Area') or n:find('Corridor') or n:find('Position') or n:find('Polygon')
+                or n:find('Bound') or n:find('Inside') or n:find('Contain') or n:find('Shape') then names[#names + 1] = n end
+        end)
+    end)
+    add('  trail map functions: ' .. (#names > 0 and table.concat(names, ', ') or '(none found)'))
+    return lines
+end
+
 -- The game's open/closed switch of one trail, read right now (nil if it can't be read). Only that one field of
 -- the trail is touched.
 -- The same for several trails at once (one pass over the list): {[id] = true/false} for the ones it could read.
