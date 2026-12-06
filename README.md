@@ -1,8 +1,14 @@
+***AI GENERATED CONTENT DISCLAIMER: I've had fun playing Ski-E-O so far, and this project is a fun test of claude code's skill. I am in no way fully confident that the mod will be free of all bugs or security issues, so use it at your own risk. I (human Kaleb) have tested the project against a local save and have not observed anything particularly worrisome. Have fun and let me know if you find any issues :)***
+
 # Ski Patrol Trail Management (`ski-patrol-trail-management`)
 
-A Ski-E-O! mod that adds a ski patrol. The patrol watches the weather, the snow and
+A Ski-E-O! mod that adds a ski patrol trail management function. The patrol watches the weather, the snow and
 the snowcats, closes runs when they're unsafe and reopens them when conditions
 recover. It works on every resort, including the stock maps.
+
+## Screenshots
+<img width="531" height="248" alt="image" src="https://github.com/user-attachments/assets/50c30023-4bad-4b98-a18e-65daa905a9a0" />
+<img width="525" height="305" alt="image" src="https://github.com/user-attachments/assets/87642b49-8d59-49c9-a2b8-611915187838" />
 
 ## What it does
 
