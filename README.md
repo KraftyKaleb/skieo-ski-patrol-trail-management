@@ -34,7 +34,7 @@ more of new snow (wet snow).
 **Steepness** is measured from the run's own geometry: the steepest average pitch
 over any 20 m section. The game's difficulty rating is used too, where it's
 available. Every segment of a run is measured (`read_all_segments = false` in `config.lua` goes back
-to the first segment only, as before 0.4.1).
+to the first segment only, as before 0.2.0).
 
 **How snow is read.** A cross-section of the run is read every 10 m, with 5 points spread across the run's
 own width (the game's corridor width). Points the game says are outside the run are left out. A
@@ -83,7 +83,7 @@ reopens its runs when conditions recover.
 Every closure and reopening goes in the log with its reason. A report looks like this:
 
 ```text
-[Ski Patrol] Report (version 0.1.5)
+[Ski Patrol] Report (version 0.2.0)
 [Ski Patrol]   Weather: blizzard, -9 °C at the top. New snow (model): 25 cm. Avalanche danger: 3 (considerable).
 [Ski Patrol]   Snow cover readings: available (ok)
 [Ski Patrol]   "Bunny Hill": 6° steepest, 300 m, cover 120 cm. open
@@ -105,7 +105,7 @@ Install it from the Mods menu / Mod Manager, or by hand: unzip `ski-patrol-trail
 (or add an empty `enabled.txt` to the folder). It loads when the game starts. The mod's `Id` and
 folder name are `ski-patrol-trail-management`; keep them.
 
-**Snow cover readings** come from native code that ships with the mod. Since 0.5 that is
+**Snow cover readings** come from native code that ships with the mod. Since 0.2.0 that is
 `dlls/main.dll`, a small UE4SS C++ mod (PatrolCore, source in `Native/PatrolCore/`) that UE4SS
 starts next to the Lua scripts. It reads the snow inside the game in one call per run, with no
 files in between. When it isn't loaded, the mod falls back to `Native/PatrolSnow.dll`, which
@@ -164,7 +164,7 @@ game's trail, time, weather, grooming and snow systems) and checked with automat
 tests against a fake game. The snow reader's fingerprints were confirmed against the
 CL8198 `skieogame.exe`, but its memory reads have only run against a fake snow cache. **It hasn't run inside Ski-E-O! yet.** Please check:
 
-1. **Startup:** the UE4SS log shows `[Ski Patrol] 0.1.5 loaded`.
+1. **Startup:** the UE4SS log shows `[Ski Patrol] 0.2.0 loaded`.
 2. **The report:** press F9 in a resort. Each run should be listed with a believable
    steepness and length, and the weather should match the game's. If no runs are
    listed or you see `[Ski Patrol] error:`, send the log lines.
