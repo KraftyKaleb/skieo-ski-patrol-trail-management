@@ -252,7 +252,12 @@ assert(snow.cover == 10 and math.abs(snow.thin_m - 30) < 0.5, 'thin band across 
 -- Thin band but with a 5 m gully of good snow at x = cx: stays open
 for i, p in ipairs(job.samples) do rows[i] = {total = (math.abs(p.y - cy) < 1500 and math.abs(p.x - cx) > 100) and 10 or 80} end
 snow = Rules.snow(Rules.stations(job.samples, rows, 500), Rules.config({}))
-assert(snow.thin_m == 0, 'a 5 m lane of good snow through the band')
+assert(snow.thin_m == 0, 'as a run: a 5 m lane of good snow through the band')
+snow = Rules.snow(Rules.stations(job.samples, rows, 500, 0.5), Rules.config({}))
+assert(math.abs(snow.thin_m - 30) < 0.5, 'as a bowl (half the width): the lane is not enough')
+for i, p in ipairs(job.samples) do rows[i] = {total = (math.abs(p.y - cy) < 1500 and p.x < cx - 2000) and 10 or 80} end
+snow = Rules.snow(Rules.stations(job.samples, rows, 500, 0.5), Rules.config({}))
+assert(snow.thin_m == 0, 'as a bowl: a third of the width thin is fine')
 -- No answers at all: fallback disc of the width
 local job2 = Rules.bowl_survey(curves, {})
 while not Rules.bowl_step(job2, {}) do end

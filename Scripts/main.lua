@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.5'
+local VERSION = '0.3.6'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -321,7 +321,7 @@ local function stations_so_far(s, upto)
     for i, p in ipairs(run.samples) do
         if got[i] ~= nil then points[#points + 1] = p; rows[#rows + 1] = got[i] end
     end
-    return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100)
+    return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100, run.bowl and Patrol.cfg.bowl_width_share or nil)
 end
 
 -- Bowls are surveyed before their snow can be read: the game is asked which points of a grid are inside the
@@ -517,8 +517,8 @@ function Patrol.snow_map()
             end
             local snow = run.snow
             local segments = #(run.trail.curves or {})
-            local what = run.bowl and 'bowl' or string.format('%d segment%s read', segments, segments == 1 and '' or 's')
-            log(string.format('  %s: %s, best lane %s cm; cross-sections top to bottom: %s', name_of(run), what,
+            local what = run.bowl and string.format('bowl (a cross-section counts as the depth %.0f %% of its width has)', Patrol.cfg.bowl_width_share * 100) or string.format('%d segment%s read', segments, segments == 1 and '' or 's')
+            log(string.format('  %s: %s, %s %s cm; cross-sections top to bottom: %s', name_of(run), what, run.bowl and 'thinnest' or 'best lane',
                 depth(run.cover), table.concat(parts, ' ')))
             if snow and snow.thin_m > 0 then
                 log(string.format('    thin (below %.0f cm): %.0f m, from %.0f m to %.0f m down the run', Patrol.cfg.thin_close_cm,

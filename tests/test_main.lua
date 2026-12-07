@@ -284,11 +284,18 @@ assert(#bowl.samples > 150, 'a grid of snow points over the bowl, got ' .. #bowl
 assert(logged('"Big Bowl" is a bowl: 1[0-3] cross%-sections down 1[0-2][0-9] m.*area from its outline %(48 points%)'), 'survey logged')
 assert(bowl.profile.pitch_deg == 31, 'bowl pitch is the game\'s MaxSlopeAngle: ' .. bowl.profile.pitch_deg)
 assert(bowl.cover == 120 and not closed(7), 'deep bowl stays open')
--- A thin band 30 m deep right across the bowl closes it; a 5 m gully of good snow through it keeps it open.
+-- A bowl is judged by width, not by one lane: a thin band 30 m deep over a third of its width leaves it open;
+-- over all of it but a 5 m gully, it closes.
 local deep = snow_depth
-snow_depth = function(x, y) if math.abs(y + 100000) < 1500 and math.abs(x - 100000) > 200 then return 15 end return deep(x, y) end
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 and x < 100000 - 2000 then return 15 end return deep(x, y) end
 for _ = 1, 50 do pump(1, 0.01) end     -- (deep cover is read again after three refreshes)
-assert(not closed(7), 'a skiable lane through the thin band keeps the bowl open')
+assert(not closed(7), 'thin over a third of the width: the bowl stays open')
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 and math.abs(x - 100000) > 200 then return 15 end return deep(x, y) end
+for _ = 1, 50 do pump(1, 0.01) end
+assert(closed(7) and logged('"Big Bowl" closed: thin snow'), 'a 5 m gully does not keep a bowl open')
+snow_depth = deep
+for _ = 1, 50 do pump(1, 0.01) end
+assert(not closed(7), 'reopens')
 snow_depth = function(x, y) if math.abs(y + 100000) < 1500 then return 15 end return deep(x, y) end
 for _ = 1, 50 do pump(1, 0.01) end
 assert(closed(7) and logged('"Big Bowl" closed: thin snow'), 'thin band right across closes the bowl')

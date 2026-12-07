@@ -34,6 +34,9 @@ Rules.DEFAULTS = {
     -- A cross-section is skiable when some lane this wide across it has enough snow; its depth is that lane's.
     -- So a thin edge, a dug-out spot by a lift or a hut beside the run never closes the run by itself.
     snow_lane_m = 5,
+    -- Bowls: a cross-section of a bowl is skiable when at least this share of its width has enough snow (one good
+    -- 5 m lane is no use on a bowl hundreds of metres wide). The 20 m rule then applies as on a run.
+    bowl_width_share = 0.5,
     -- Read every segment of a run (AdditionalCurves), by length and index. false: only the first segment, as
     -- before 0.4.1 (reading them with ForEach crashed the game on CL8198; this way passed on CL8239).
     read_all_segments = true,
@@ -135,6 +138,7 @@ function Rules.config(user, warn)
     cfg.snow_stations = math.max(4, math.min(256, math.floor(cfg.snow_stations)))
     cfg.snow_lane_points = math.max(1, math.min(9, math.floor(cfg.snow_lane_points)))
     cfg.snow_lane_m = math.max(0, cfg.snow_lane_m)
+    cfg.bowl_width_share = math.max(0.05, math.min(1, cfg.bowl_width_share))
     cfg.thin_stretch_m = math.max(0, cfg.thin_stretch_m)
     cfg.snow_unknown_hold_hours = math.max(0, cfg.snow_unknown_hold_hours)
     cfg.snow_edge_offset_m = math.max(0, math.min(15, cfg.snow_edge_offset_m))
@@ -327,9 +331,10 @@ function Rules.best_lane(cells, lane_cm)
 end
 
 -- One reading per cross-section from the readings of its points (`rows`, same order as `points`; a row is
--- {total = cm} or false). `total` is the best lane's depth (false when nothing was read), `thinnest` the
+-- {total = cm} or false). `total` is the best lane's depth (with `share`, for a bowl: the depth that share of
+-- the cross-section's width has at least) (false when nothing was read), `thinnest` the
 -- thinnest point; line, left and right are the middle point and the two outer ones (for the snow map).
-function Rules.stations(points, rows, lane_cm)
+function Rules.stations(points, rows, lane_cm, share)
     lane_cm = lane_cm or 500
     local out, order = {}, {}
     for i, p in ipairs(points) do
@@ -354,7 +359,17 @@ function Rules.stations(points, rows, lane_cm)
             if c.depth and (thinnest == nil or c.depth < thinnest) then thinnest = c.depth end
         end
         line = mid and mid.depth
-        local lane = Rules.best_lane(st.cells, lane_cm)
+        local lane
+        if share then
+            -- A bowl: the depth that `share` of the cross-section's width has at least (its points are evenly
+            -- spaced, so each stands for the same width).
+            local known = {}
+            for _, c in ipairs(st.cells) do if c.depth then known[#known + 1] = c.depth end end
+            table.sort(known, function(a, b) return a > b end)
+            if #known > 0 then lane = known[math.max(1, math.min(#known, math.ceil(#known * share)))] end
+        else
+            lane = Rules.best_lane(st.cells, lane_cm)
+        end
         local depths = {}
         for i, c in ipairs(st.cells) do depths[i] = c.depth end
         list[#list + 1] = {station = k, total = lane or false, thinnest = thinnest, line = line,

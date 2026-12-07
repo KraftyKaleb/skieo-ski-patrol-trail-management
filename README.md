@@ -47,8 +47,8 @@ thin stretch, and the points across the shallowest one.
 game, so before 0.3.0 its snow was read at a single meaningless point. Now the mod takes the bowl's outline as
 the game keeps it (`BowlOutline`, or `BowlCenter` and `BowlRadius`), measures the ground to find which way is
 downhill, and lays a grid over the area: a cross-section every 10 m down the fall line, with a point every 5 m
-across the bowl's real width. The same rule as a run then applies: the bowl closes only when 20 m in a row has
-no 5 m lane with enough snow. The bowl's steepness is the game's own `MaxSlopeAngle` for it, so avalanche
+across the bowl's real width. A cross-section of a bowl is skiable when at least half its width has enough snow (one good 5 m
+strip is no use on a bowl hundreds of metres wide), and the bowl closes when 20 m in a row isn't skiable. The bowl's steepness is the game's own `MaxSlopeAngle` for it, so avalanche
 danger applies to bowls properly. The grid is worked out once per bowl shape, a little at a time.
 
 **Your closures win.** The patrol never opens a run you closed. If you reopen a
@@ -151,6 +151,7 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `thin_close_cm`, `thin_open_cm` | 25, 35 | Close and reopen depths. |
 | `thin_stretch_m` | 20 | How long a thin stretch must be to close the run (and to keep it closed, at the reopen depth). |
 | `snow_lane_m`, `snow_lane_points` | 5, 5 | Width of a skiable lane, and points read across the run. |
+| `bowl_width_share` | 0.5 | Bowls: a cross-section is skiable when this share of its width has enough snow (instead of one lane). |
 | `snow_sample_spacing_m`, `snow_stations` | 10, 128 | Metres between cross-sections, and the most cross-sections on one run. |
 | `snow_unknown_hold_hours` | 2 | How long a thin-snow closure is kept while the snow can't be read. |
 | `grooming`, `grooming_max_hours` | `true`, 4 | Close during grooming. |
