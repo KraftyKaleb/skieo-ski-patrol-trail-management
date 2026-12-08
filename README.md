@@ -160,6 +160,7 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `override_hours` | 24 | How long a run you reopened is left alone. |
 | `units` | `'auto'` | Units in messages: `'auto'` (the game's Measurement System), `'metric'` or `'imperial'`. |
 | `trail_panel` | `true` | Show the Ski patrol section in the trail panel. Set `false` (and restart the game) if it causes any trouble. |
+| `alerts` | `true` | Alert in the game when the patrol closes or reopens a run: the popup under the bell (top right) and a row in the bell's list. The game's list only takes guest alerts, so a row reads "0 guests: Closed by ski patrol: … (Run name)". |
 | `tick_ms` | 1000 | Real milliseconds between patrol checks. |
 | `snow_ms_per_tick` | 4 | Milliseconds of each check spent reading snow (twice that for two minutes after F10). A frame at 60 fps is 16.7 ms. |
 | `snow_ms_per_frame` | 1.5 | With the C++ reader, snow is also read every other frame between checks for this many milliseconds (twice that after F10), so a big resort is read in seconds. 0 reads only in checks. |

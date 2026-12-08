@@ -372,6 +372,23 @@ function Native.describe_trail_type()
     return lines
 end
 
+-- An alert in the game's own UI: the popup under the bell (top right) and a row in the bell's notification list.
+-- The list itself (NotificationLogSubsystem) has nothing Lua can call; the game's guest alerts are the reachable
+-- way in. GuestAlertToastWidget:OnGuestNeedSpike writes "<N> guests: <want> (<where>)" to the list, with the
+-- icon of `experience` (EGuestExperienceType; 3 = StuckInLiftLine, an hourglass, uses that wording; some others
+-- use a fixed sentence instead). Checked on CL8239 on the Testbench resort. Returns true, or nil and why.
+function Native.alert(want, where, x, y, z, experience)
+    local ui = subsystem('UIManagerComponent')
+    if not ui then return nil, 'no game UI' end
+    local ok, failure = pcall(function()
+        local toast = ui.GuestAlertToastWidget
+        if not valid(toast) then error('no alert widget') end
+        toast:OnGuestNeedSpike(experience or 3, 0, {X = x or 0, Y = y or 0, Z = z or 0}, FText(want), FText(where), -1)
+    end)
+    if not ok then return nil, tostring(failure) end
+    return true
+end
+
 -- The game's open/closed switch of one trail, read right now (nil if it can't be read). Only that one field of
 -- the trail is touched.
 -- The same for several trails at once (one pass over the list): {[id] = true/false} for the ones it could read.

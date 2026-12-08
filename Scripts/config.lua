@@ -35,4 +35,7 @@ return {
 
     -- false: no Ski patrol section in the trail panel (restart the game after changing).
     -- trail_panel = true,
+
+    -- false: no in-game alert (bell, top right) when the patrol closes or reopens a run.
+    -- alerts = true,
 }

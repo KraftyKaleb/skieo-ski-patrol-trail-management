@@ -95,6 +95,10 @@ Rules.DEFAULTS = {
     override_hours = 24,
     -- Show the "Ski patrol" section (closure reason, reopen button) in the trail panel.
     trail_panel = true,
+    -- Tell you in the game when the patrol closes or reopens a run: the alert under the bell (top right) and a
+    -- row in its list. The game's list only takes guest alerts, so a row reads "0 guests: Closed by ski patrol:
+    -- ... (Run name)".
+    alerts = true,
     log_prefix = '[Ski Patrol]',
 }
 

@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.3.7'
+local VERSION = '0.3.8'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -739,6 +739,16 @@ function Patrol.step()
             if ok then
                 trail.disabled = action == 'close'
                 remember(name_of(run) .. ' ' .. message)
+                if Patrol.cfg.alerts then
+                    local what = message:gsub('^closed: ', 'Closed by ski patrol: '):gsub('^reopened: ', 'Reopened by ski patrol: ')
+                    local name = trail.name and trail.name ~= '' and trail.name or ('Run ' .. trail.id)
+                    local top = run.top or {}
+                    local shown, why = Native.alert(what, name, top.x, top.y, top.z)
+                    if not shown and not Patrol.alert_failed then
+                        Patrol.alert_failed = true
+                        log('in-game alerts unavailable: ' .. tostring(why))
+                    end
+                end
             else
                 log(string.format('could not %s %s: %s', action, name_of(run), tostring(failure)))
                 if action == 'close' then run.mem.owned, run.mem.reasons = false, {} else run.mem.owned = true end

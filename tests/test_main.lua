@@ -169,8 +169,15 @@ local trail_map = object('TrailMapSubsystem', {
         trails[id].bManuallyDisabled = disabled
     end,
 })
+-- The game's alert popup (bell, top right): the patrol's closures go through its guest-alert function.
+local alerts = {}
+local toast = {IsValid = function() return true end,
+    OnGuestNeedSpike = function(_, experience, count, where, want, location, trail)
+        alerts[#alerts + 1] = {experience = experience, count = count, want = want.text, location = location.text, trail = trail}
+    end}
+local ui_manager = object('UIManagerComponent', {GuestAlertToastWidget = toast})
 local subsystems = {TimeSubsystem = time, WeatherSubsystem = weather, GroomingSubsystem = grooming,
-    SnowStateCache = snow_cache, TrailMapSubsystem = trail_map}
+    SnowStateCache = snow_cache, TrailMapSubsystem = trail_map, UIManagerComponent = ui_manager}
 FindAllOf = function(name) return subsystems[name] and {subsystems[name]} or nil end
 
 -- The mod's own snow reader (Native/PatrolSnow.dll): reads the SKSN v2 job, writes results and a status line.
@@ -277,6 +284,11 @@ pump(1)
 assert(closed(5) and not closed(1) and not closed(2) and not closed(3), 'thin cover closes Low Traverse')
 assert(not closed(6) and Patrol.runs['6@0,500'] and not Patrol.runs['6@0,500'].mem.owned, 'a run with no switches on is never closed')
 assert(logged('"Low Traverse" closed: thin snow from 0 m to [%d]+ m down the run %(15 cm at the thinnest%)'), 'closure logged')
+local alerted = false
+for _, a in ipairs(alerts) do
+    if a.location == 'Low Traverse' and a.want:find('^Closed by ski patrol: thin snow') and a.count == 0 and a.experience == 3 then alerted = true end
+end
+assert(alerted, 'thin-snow closure alerted in the game')
 assert(jobs >= 5, 'snow sampled through the loader DLL')
 assert(#Patrol.runs['1@0,0'].trail.curves == 4, 'every segment read')
 assert(struct_get == 0, ':get() asked of a struct ' .. struct_get .. ' times')
@@ -349,6 +361,7 @@ assert(closed(4), 'player closure still closed')
 snow_depth = function() return 120 end
 for _ = 1, 16 do pump(1, 0.1) end
 assert(not closed(5), 'thin run reopens once covered')
+assert(alerts[#alerts].location == 'Low Traverse' and alerts[#alerts].want:find('^Reopened by ski patrol'), 'reopening alerted')
 
 -- Grooming closes a run while the snowcat works.
 game.grooming[1] = true
