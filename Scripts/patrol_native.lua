@@ -10,13 +10,14 @@ local function valid(o)
 end
 Native.valid = valid
 
+-- The value inside a ForEach key or value (a UE4SS param wrapper): one :get(), nothing more. Never call :get()
+-- on a struct (a trail info, a curve, a vector): UE4SS raises an error from inside its own lookup for that, and
+-- doing it thousands of times while a resort loads goes with an intermittent crash in UE4SS.dll (+0xc81470, seen
+-- from Nov 29 to Dec 7, always while the patrol was reading trails).
 local function unwrap(value)
-    for _ = 1, 3 do
-        if type(value) ~= 'userdata' and type(value) ~= 'table' then break end
-        local ok, inner = pcall(function() return value:get() end)
-        if not ok then break end
-        value = inner
-    end
+    if type(value) ~= 'userdata' and type(value) ~= 'table' then return value end
+    local ok, inner = pcall(function() return value:get() end)
+    if ok then return inner end
     return value
 end
 
@@ -118,12 +119,10 @@ function Native.weather(x, y, z)
 end
 
 local function point(v)
-    v = unwrap(v)
     return {x = tonumber(v.X) or 0, y = tonumber(v.Y) or 0, z = tonumber(v.Z) or 0}
 end
 
 local function curve(v)
-    v = unwrap(v)
     local c = {point(v.StartPoint), point(v.ControlPoint), point(v.Endpoint)}
     -- The corridor width at each end (cm), where the game has it.
     pcall(function() c.w0, c.w1 = tonumber(v.CorridorWidth), tonumber(v.EndCorridorWidth) end)
@@ -225,9 +224,9 @@ function Native.trails(limit, all_segments)
             -- multi-segment run loads. Steepness is therefore measured on the
             -- first segment of each run.
             -- Optional: the native difficulty enum, if the struct exposes it.
-            pcall(function() copy.difficulty = tonumber(unwrap(info.Difficulty)) end)
+            pcall(function() copy.difficulty = tonumber(info.Difficulty) end)
             -- The trail's shape: 0 a run along its curves, 1 a bowl (an open area; see Rules.bowl_survey).
-            pcall(function() copy.shape = tonumber(unwrap(info.Shape)) end)
+            pcall(function() copy.shape = tonumber(info.Shape) end)
             if copy.shape == 1 then
                 -- A bowl: its curve is all zeros; the game keeps the area as BowlOutline (points around its edge,
                 -- read by length and index like AdditionalCurves), BowlCenter and BowlRadius, and its own

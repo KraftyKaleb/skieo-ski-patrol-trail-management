@@ -96,7 +96,10 @@ NotifyOnNewObject = function(class, fn) new_object[class] = fn end
 local function frames(n) for _ = 1, n or 1 do for _, fn in ipairs(frame_loops) do fn() end end end
 
 -- Native trails: id -> info. Curves are quadratic Béziers in cm.
-local function v(x, y, z) return {X = x * 100, Y = y * 100, Z = z * 100} end
+-- A struct in UE4SS has no :get(); asking for it raises an error inside UE4SS (the patrol must never do it).
+local struct_get = 0
+local struct_mt = {__index = function(_, k) if k == 'get' then struct_get = struct_get + 1 end end}
+local function v(x, y, z) return setmetatable({X = x * 100, Y = y * 100, Z = z * 100}, struct_mt) end
 local function straight(x0, z0, length, drop, y)
     local curves = {}
     local segments = 4
@@ -124,9 +127,11 @@ local function array(items)
 end
 local trails = {}
 local function add_trail(id, name, curves, extra)
+    for _, c in ipairs(curves) do setmetatable(c, struct_mt) end
     local info = {TrailId = id, DisplayName = {ToString = function() return name end},
         bManuallyDisabled = false, Curve = curves[1], AdditionalCurves = array({table.unpack(curves, 2)})}
     for k, x in pairs(extra or {}) do info[k] = x end
+    setmetatable(info, struct_mt)
     trails[id] = info
     return info
 end
@@ -274,6 +279,7 @@ assert(not closed(6) and Patrol.runs['6@0,500'] and not Patrol.runs['6@0,500'].m
 assert(logged('"Low Traverse" closed: thin snow from 0 m to [%d]+ m down the run %(15 cm at the thinnest%)'), 'closure logged')
 assert(jobs >= 5, 'snow sampled through the loader DLL')
 assert(#Patrol.runs['1@0,0'].trail.curves == 4, 'every segment read')
+assert(struct_get == 0, ':get() asked of a struct ' .. struct_get .. ' times')
 local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
 
