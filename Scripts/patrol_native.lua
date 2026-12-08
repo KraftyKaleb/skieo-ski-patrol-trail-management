@@ -10,13 +10,14 @@ local function valid(o)
 end
 Native.valid = valid
 
+-- The value inside a ForEach key or value (a UE4SS param wrapper): one :get(), nothing more. Never call :get()
+-- on a struct (a trail info, a curve, a vector): UE4SS raises an error from inside its own lookup for that, and
+-- doing it thousands of times while a resort loads goes with an intermittent crash in UE4SS.dll (+0xc81470, seen
+-- from Nov 29 to Dec 7, always while the patrol was reading trails).
 local function unwrap(value)
-    for _ = 1, 3 do
-        if type(value) ~= 'userdata' and type(value) ~= 'table' then break end
-        local ok, inner = pcall(function() return value:get() end)
-        if not ok then break end
-        value = inner
-    end
+    if type(value) ~= 'userdata' and type(value) ~= 'table' then return value end
+    local ok, inner = pcall(function() return value:get() end)
+    if ok then return inner end
     return value
 end
 
@@ -118,12 +119,10 @@ function Native.weather(x, y, z)
 end
 
 local function point(v)
-    v = unwrap(v)
     return {x = tonumber(v.X) or 0, y = tonumber(v.Y) or 0, z = tonumber(v.Z) or 0}
 end
 
 local function curve(v)
-    v = unwrap(v)
     local c = {point(v.StartPoint), point(v.ControlPoint), point(v.Endpoint)}
     -- The corridor width at each end (cm), where the game has it.
     pcall(function() c.w0, c.w1 = tonumber(v.CorridorWidth), tonumber(v.EndCorridorWidth) end)
@@ -143,6 +142,22 @@ function Native.in_corridor(id, x, y, z)
     end
     if not ok or inside == nil then return nil end
     return inside and true or false
+end
+
+-- Ground height (cm) at a position, from the game's TerrainUtils; nil if it can't say. Used for bowls.
+local terrain
+function Native.height(x, y)
+    if not valid(terrain) then
+        local ok, found = pcall(StaticFindObject, '/Script/SkiResortSimulator.Default__TerrainUtils')
+        if not ok or not valid(found) then return nil end
+        terrain = found
+    end
+    local w = world()
+    if not w then return nil end
+    local ok, z = pcall(function() return terrain:GetHeightAtLocation(w, {X = x, Y = y}) end)
+    z = ok and tonumber(z) or nil
+    if z and (z ~= z or math.abs(z) > 1e9) then z = nil end
+    return z
 end
 
 -- The patrol's copy of each trail, kept between checks. Reading a trail out of the game is slow, so a check only
@@ -209,11 +224,28 @@ function Native.trails(limit, all_segments)
             -- multi-segment run loads. Steepness is therefore measured on the
             -- first segment of each run.
             -- Optional: the native difficulty enum, if the struct exposes it.
-            pcall(function() copy.difficulty = tonumber(unwrap(info.Difficulty)) end)
+            pcall(function() copy.difficulty = tonumber(info.Difficulty) end)
+            -- The trail's shape: 0 a run along its curves, 1 a bowl (an open area; see Rules.bowl_survey).
+            pcall(function() copy.shape = tonumber(info.Shape) end)
+            if copy.shape == 1 then
+                -- A bowl: its curve is all zeros; the game keeps the area as BowlOutline (points around its edge,
+                -- read by length and index like AdditionalCurves), BowlCenter and BowlRadius, and its own
+                -- MaxSlopeAngle (degrees).
+                local bowl = {outline = {}}
+                pcall(function() bowl.center = point(info.BowlCenter) end)
+                pcall(function() bowl.radius = tonumber(info.BowlRadius) end)
+                pcall(function() bowl.slope = tonumber(info.MaxSlopeAngle) end)
+                if all_segments then pcall(function()      -- (an array, read like AdditionalCurves: same setting)
+                    local outline = info.BowlOutline
+                    local n = #outline
+                    for i = 1, math.min(n, 1024) do bowl.outline[#bowl.outline + 1] = point(outline[i]) end
+                end) end
+                copy.bowl = bowl
+            end
             if copy.disabled == nil or #copy.curves == 0 then return end
             if trail then
                 -- A closure the patrol made itself since the last read stays until the game says otherwise.
-                trail.name, trail.disabled, trail.curves, trail.difficulty = copy.name, copy.disabled, copy.curves, copy.difficulty
+                trail.name, trail.disabled, trail.curves, trail.difficulty, trail.shape, trail.bowl = copy.name, copy.disabled, copy.curves, copy.difficulty, copy.shape, copy.bowl
             else
                 trail = copy
                 known[id] = trail
@@ -229,6 +261,132 @@ function Native.trails(limit, all_segments)
     end
     table.sort(list, function(a, b) return a.id < b.id end)
     return list, slots > 1
+end
+
+-- Diagnostic (0.3.x): how the game describes a trail, as log lines, to find where a bowl's area is kept.
+-- Only the type information is read (names and kinds of fields, names and parameters of functions), never a
+-- field's value: 0.3.1 read the values of every field and crashed the game (UE4SS reads some kinds of field
+-- through a null pointer, which pcall can't catch, as with AdditionalCurves on CL8198).
+function Native.describe_trail_type()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    local map = subsystem('TrailMapSubsystem')
+    if not map then return {'no trail map'} end
+    local function name_of(o)
+        local ok, n = pcall(function() return o:GetFName():ToString() end)
+        return ok and n or '?'
+    end
+    local function kind_of(prop)
+        local ok, k = pcall(function() return prop:GetClass():GetFName():ToString() end)
+        return ok and k or '?'
+    end
+    local function describe(prop)
+        local kind = kind_of(prop)
+        local extra = ''
+        if kind == 'StructProperty' then
+            local ok, n = pcall(function() return name_of(prop:GetStruct()) end)
+            if ok then extra = ' ' .. n end
+        elseif kind == 'ArrayProperty' then
+            pcall(function()
+                local inner = prop:GetInner()
+                local ik = kind_of(inner)
+                extra = ' of ' .. ik
+                if ik == 'StructProperty' then extra = extra .. ' ' .. name_of(inner:GetStruct()) end
+            end)
+        elseif kind == 'EnumProperty' or kind == 'ByteProperty' then
+            pcall(function() extra = ' ' .. name_of(prop:GetEnum()) end)
+        end
+        return name_of(prop) .. ' (' .. kind .. extra .. ')'
+    end
+    local function fields(struct, depth, prefix)
+        local list = {}
+        pcall(function()
+            struct:ForEachProperty(function(prop)
+                list[#list + 1] = describe(prop)
+                if depth > 0 and kind_of(prop) == 'StructProperty' then
+                    local ok, sub = pcall(function() return prop:GetStruct() end)
+                    if ok and sub then
+                        local inner = fields(sub, depth - 1)
+                        if #inner > 0 then list[#list] = list[#list] .. ' {' .. table.concat(inner, ', ') .. '}' end
+                    end
+                end
+            end)
+        end)
+        return list
+    end
+    -- The trail info struct, found from the map property's own type (no trail is read).
+    local found = false
+    pcall(function()
+        map:GetClass():ForEachProperty(function(prop)
+            if name_of(prop) == 'RegisteredTrails' then
+                found = true
+                add('  RegisteredTrails: ' .. describe(prop))
+                local ok, value = pcall(function() return prop:GetValueProp() end)
+                if ok and value then
+                    add('  trail info: ' .. describe(value))
+                    local okst, st = pcall(function() return value:GetStruct() end)
+                    if okst and st then
+                        for _, line in ipairs(fields(st, 1)) do add('    ' .. line) end
+                    end
+                else
+                    add('  (the map\'s value type is not readable: ' .. tostring(value) .. ')')
+                end
+            end
+        end)
+    end)
+    if not found then add('  RegisteredTrails not found on the trail map class') end
+    -- The structs and enums trails are made of, found by name (type objects only, nothing of a trail is read).
+    if type(StaticFindObject) == 'function' then
+        for _, n in ipairs({'TrailInfo', 'TrailData', 'RegisteredTrail', 'RegisteredTrailInfo', 'TrailRecord',
+                'TrailEntry', 'TrailRegistration', 'TrailDefinition', 'TrailNode', 'TrailCurve', 'TrailBowl', 'BowlInfo',
+                'BowlData', 'TrailArea', 'TrailPolygon', 'TrailShapeData'}) do
+            local ok, st = pcall(StaticFindObject, '/Script/SkiResortSimulator.' .. n)
+            if ok and valid(st) then
+                add('  struct ' .. n .. ': ' .. table.concat(fields(st, 1), ', '))
+            end
+        end
+        for _, n in ipairs({'ETrailShape', 'ETrailType', 'ETrailKind'}) do
+            local ok, en = pcall(StaticFindObject, '/Script/SkiResortSimulator.' .. n)
+            if ok and valid(en) then
+                local names = {}
+                pcall(function() en:ForEachName(function(name, value) names[#names + 1] = name:ToString() .. '=' .. tostring(value) end) end)
+                add('  enum ' .. n .. ': ' .. table.concat(names, ', '))
+            end
+        end
+    end
+    -- Every other field of the trail map and its functions, with their parameters.
+    local others = {}
+    pcall(function()
+        map:GetClass():ForEachProperty(function(prop)
+            if name_of(prop) ~= 'RegisteredTrails' then others[#others + 1] = describe(prop) end
+        end)
+    end)
+    add('  trail map fields: ' .. (#others > 0 and table.concat(others, ', ') or '(none)'))
+    pcall(function()
+        map:GetClass():ForEachFunction(function(fn)
+            local params = {}
+            pcall(function() fn:ForEachProperty(function(p) params[#params + 1] = describe(p) end) end)
+            add('  function ' .. name_of(fn) .. '(' .. table.concat(params, ', ') .. ')')
+        end)
+    end)
+    return lines
+end
+
+-- An alert in the game's own UI: the popup under the bell (top right) and a row in the bell's notification list.
+-- The list itself (NotificationLogSubsystem) has nothing Lua can call; the game's guest alerts are the reachable
+-- way in. GuestAlertToastWidget:OnGuestNeedSpike writes "<N> guests: <want> (<where>)" to the list, with the
+-- icon of `experience` (EGuestExperienceType; 3 = StuckInLiftLine, an hourglass, uses that wording; some others
+-- use a fixed sentence instead). Checked on CL8239 on the Testbench resort. Returns true, or nil and why.
+function Native.alert(want, where, x, y, z, experience)
+    local ui = subsystem('UIManagerComponent')
+    if not ui then return nil, 'no game UI' end
+    local ok, failure = pcall(function()
+        local toast = ui.GuestAlertToastWidget
+        if not valid(toast) then error('no alert widget') end
+        toast:OnGuestNeedSpike(experience or 3, 0, {X = x or 0, Y = y or 0, Z = z or 0}, FText(want), FText(where), -1)
+    end)
+    if not ok then return nil, tostring(failure) end
+    return true
 end
 
 -- The game's open/closed switch of one trail, read right now (nil if it can't be read). Only that one field of

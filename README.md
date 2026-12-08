@@ -43,6 +43,14 @@ by a lift or a hut beside the run never closes it on its own, wherever it is on 
 when cross-sections without such a lane go on for 20 m. F10 writes the snow map: every cross-section, the
 thin stretch, and the points across the shallowest one.
 
+**Bowls** (open areas rather than a line) are read over their whole area. A bowl's curve is all zeros in the
+game, so before 0.3.0 its snow was read at a single meaningless point. Now the mod takes the bowl's outline as
+the game keeps it (`BowlOutline`, or `BowlCenter` and `BowlRadius`), measures the ground to find which way is
+downhill, and lays a grid over the area: a cross-section every 10 m down the fall line, with a point every 5 m
+across the bowl's real width. A cross-section of a bowl is skiable when at least half its width has enough snow (one good 5 m
+strip is no use on a bowl hundreds of metres wide), and the bowl closes when 20 m in a row isn't skiable. The bowl's steepness is the game's own `MaxSlopeAngle` for it, so avalanche
+danger applies to bowls properly. The grid is worked out once per bowl shape, a little at a time.
+
 **Your closures win.** The patrol never opens a run you closed. If you reopen a
 run the patrol closed, it leaves that run alone for 24 game hours.
 
@@ -83,7 +91,7 @@ reopens its runs when conditions recover.
 Every closure and reopening goes in the log with its reason. A report looks like this:
 
 ```text
-[Ski Patrol] Report (version 0.2.0)
+[Ski Patrol] Report (version 0.3.0)
 [Ski Patrol]   Weather: blizzard, -9 °C at the top. New snow (model): 25 cm. Avalanche danger: 3 (considerable).
 [Ski Patrol]   Snow cover readings: available (ok)
 [Ski Patrol]   "Bunny Hill": 6° steepest, 300 m, cover 120 cm. open
@@ -143,6 +151,7 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `thin_close_cm`, `thin_open_cm` | 25, 35 | Close and reopen depths. |
 | `thin_stretch_m` | 20 | How long a thin stretch must be to close the run (and to keep it closed, at the reopen depth). |
 | `snow_lane_m`, `snow_lane_points` | 5, 5 | Width of a skiable lane, and points read across the run. |
+| `bowl_width_share` | 0.5 | Bowls: a cross-section is skiable when this share of its width has enough snow (instead of one lane). |
 | `snow_sample_spacing_m`, `snow_stations` | 10, 128 | Metres between cross-sections, and the most cross-sections on one run. |
 | `snow_unknown_hold_hours` | 2 | How long a thin-snow closure is kept while the snow can't be read. |
 | `grooming`, `grooming_max_hours` | `true`, 4 | Close during grooming. |
@@ -151,6 +160,7 @@ Edit `Scripts/config.lua` in the installed mod folder, then run `skipatrol reloa
 | `override_hours` | 24 | How long a run you reopened is left alone. |
 | `units` | `'auto'` | Units in messages: `'auto'` (the game's Measurement System), `'metric'` or `'imperial'`. |
 | `trail_panel` | `true` | Show the Ski patrol section in the trail panel. Set `false` (and restart the game) if it causes any trouble. |
+| `alerts` | `true` | Alert in the game when the patrol closes or reopens a run: the popup under the bell (top right) and a row in the bell's list. The game's list only takes guest alerts, so a row reads "0 guests: Closed by ski patrol: … (Run name)". |
 | `tick_ms` | 1000 | Real milliseconds between patrol checks. |
 | `snow_ms_per_tick` | 4 | Milliseconds of each check spent reading snow (twice that for two minutes after F10). A frame at 60 fps is 16.7 ms. |
 | `snow_ms_per_frame` | 1.5 | With the C++ reader, snow is also read every other frame between checks for this many milliseconds (twice that after F10), so a big resort is read in seconds. 0 reads only in checks. |
@@ -164,7 +174,7 @@ game's trail, time, weather, grooming and snow systems) and checked with automat
 tests against a fake game. The snow reader's fingerprints were confirmed against the
 CL8198 `skieogame.exe`, but its memory reads have only run against a fake snow cache. **It hasn't run inside Ski-E-O! yet.** Please check:
 
-1. **Startup:** the UE4SS log shows `[Ski Patrol] 0.2.0 loaded`.
+1. **Startup:** the UE4SS log shows `[Ski Patrol] 0.3.0 loaded`.
 2. **The report:** press F9 in a resort. Each run should be listed with a believable
    steepness and length, and the weather should match the game's. If no runs are
    listed or you see `[Ski Patrol] error:`, send the log lines.

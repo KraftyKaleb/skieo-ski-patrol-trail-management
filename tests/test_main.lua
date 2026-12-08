@@ -40,8 +40,12 @@ local grooming = object('GroomingSubsystem', {
 })
 local snow_cache = object('SnowStateCache', {})
 local snow_class = {IsValid = function() return true end, GetAddress = function() return 0x9000 end}
+-- Ground falling 30° toward +y (for the bowl).
+local terrain = {IsValid = function() return true end,
+    GetHeightAtLocation = function(_, w, p) return 300000 - p.Y * math.tan(math.rad(30)) end}
 StaticFindObject = function(path)
     if path:find('^/Script/UMG%.') then return {IsValid = function() return true end, umg = path:match('[^.]+$')} end
+    if path == '/Script/SkiResortSimulator.Default__TerrainUtils' then return terrain end
     assert(path == '/Script/SkiResortSimulator.SnowStateCache')
     return snow_class
 end
@@ -92,7 +96,10 @@ NotifyOnNewObject = function(class, fn) new_object[class] = fn end
 local function frames(n) for _ = 1, n or 1 do for _, fn in ipairs(frame_loops) do fn() end end end
 
 -- Native trails: id -> info. Curves are quadratic Béziers in cm.
-local function v(x, y, z) return {X = x * 100, Y = y * 100, Z = z * 100} end
+-- A struct in UE4SS has no :get(); asking for it raises an error inside UE4SS (the patrol must never do it).
+local struct_get = 0
+local struct_mt = {__index = function(_, k) if k == 'get' then struct_get = struct_get + 1 end end}
+local function v(x, y, z) return setmetatable({X = x * 100, Y = y * 100, Z = z * 100}, struct_mt) end
 local function straight(x0, z0, length, drop, y)
     local curves = {}
     local segments = 4
@@ -120,9 +127,11 @@ local function array(items)
 end
 local trails = {}
 local function add_trail(id, name, curves, extra)
+    for _, c in ipairs(curves) do setmetatable(c, struct_mt) end
     local info = {TrailId = id, DisplayName = {ToString = function() return name end},
         bManuallyDisabled = false, Curve = curves[1], AdditionalCurves = array({table.unpack(curves, 2)})}
     for k, x in pairs(extra or {}) do info[k] = x end
+    setmetatable(info, struct_mt)
     trails[id] = info
     return info
 end
@@ -134,8 +143,21 @@ add_trail(4, 'Closed By Me', straight(0, 2300, 300, 250, 300)).bManuallyDisabled
 add_trail(5, 'Low Traverse', straight(0, 1600, 300, 40, 400))                     -- thin snow
 -- Never configured: the patrol must leave it alone (every condition is off by default).
 add_trail(6, 'Fresh Run', straight(0, 1600, 300, 40, 500))
+-- A bowl: a round open area 120 m across around (1000 m, -1000 m); its curve is a 20 m stub in the middle.
+-- As the game keeps it: the curve is all zeros, the area is BowlOutline (48 points around the edge).
+local bowl_outline = {}
+for i = 1, 48 do
+    local a = (i - 1) / 48 * 2 * math.pi
+    bowl_outline[i] = v(1000 + 60 * math.cos(a), -1000 + 60 * math.sin(a), 2500)
+end
+add_trail(7, 'Big Bowl', {{StartPoint = v(0, 0, 0), ControlPoint = v(0, 0, 0), Endpoint = v(0, 0, 0), CorridorWidth = 2000}},
+    {Shape = 1, BowlOutline = array(bowl_outline), BowlCenter = v(1000, -1000, 2500), BowlRadius = 6000, MaxSlopeAngle = 31})
+-- The game's corridor check says no to every point of a bowl.
+local function in_bowl(p) return false end
 local calls = {}
 local trail_map = object('TrailMapSubsystem', {
+    -- Only the bowl answers (the runs leave every point to the snow reader, as before).
+    IsPositionInCorridor = function(_, p, id) if id == 7 then return in_bowl(p) end return nil end,
     RegisteredTrails = {ForEach = function(_, fn)
         local ids = {}
         for id in pairs(trails) do ids[#ids + 1] = id end
@@ -147,8 +169,15 @@ local trail_map = object('TrailMapSubsystem', {
         trails[id].bManuallyDisabled = disabled
     end,
 })
+-- The game's alert popup (bell, top right): the patrol's closures go through its guest-alert function.
+local alerts = {}
+local toast = {IsValid = function() return true end,
+    OnGuestNeedSpike = function(_, experience, count, where, want, location, trail)
+        alerts[#alerts + 1] = {experience = experience, count = count, want = want.text, location = location.text, trail = trail}
+    end}
+local ui_manager = object('UIManagerComponent', {GuestAlertToastWidget = toast})
 local subsystems = {TimeSubsystem = time, WeatherSubsystem = weather, GroomingSubsystem = grooming,
-    SnowStateCache = snow_cache, TrailMapSubsystem = trail_map}
+    SnowStateCache = snow_cache, TrailMapSubsystem = trail_map, UIManagerComponent = ui_manager}
 FindAllOf = function(name) return subsystems[name] and {subsystems[name]} or nil end
 
 -- The mod's own snow reader (Native/PatrolSnow.dll): reads the SKSN v2 job, writes results and a status line.
@@ -242,6 +271,7 @@ do
     for _, key in ipairs({'1@0,0', '2@0,100', '3@0,200', '4@0,300', '5@0,400'}) do
         f:write(key, '\t\tavalanche,cold,grooming,storm,thin_cover\n')
     end
+    f:write('7@0,0\t\tthin_cover\n')
     f:close()
 end
 local Patrol = start()
@@ -254,10 +284,46 @@ pump(1)
 assert(closed(5) and not closed(1) and not closed(2) and not closed(3), 'thin cover closes Low Traverse')
 assert(not closed(6) and Patrol.runs['6@0,500'] and not Patrol.runs['6@0,500'].mem.owned, 'a run with no switches on is never closed')
 assert(logged('"Low Traverse" closed: thin snow from 0 m to [%d]+ m down the run %(15 cm at the thinnest%)'), 'closure logged')
+local alerted = false
+for _, a in ipairs(alerts) do
+    if a.location == 'Low Traverse' and a.want:find('^Closed by ski patrol: thin snow') and a.count == 0 and a.experience == 3 then alerted = true end
+end
+assert(alerted, 'thin-snow closure alerted in the game')
 assert(jobs >= 5, 'snow sampled through the loader DLL')
 assert(#Patrol.runs['1@0,0'].trail.curves == 4, 'every segment read')
+assert(struct_get == 0, ':get() asked of a struct ' .. struct_get .. ' times')
 local profile = Patrol.runs['2@0,100'].profile
 assert(math.abs(profile.pitch_deg - math.deg(math.atan(200 / 300))) < 0.5, 'couloir pitch')
+
+-- The bowl is surveyed over its whole area, not read at one point on its curve.
+local bowl = Patrol.runs['7@0,0']
+assert(bowl and bowl.bowl and not bowl.survey, 'bowl surveyed')
+assert(#bowl.samples > 150, 'a grid of snow points over the bowl, got ' .. #bowl.samples)
+assert(logged('"Big Bowl" is a bowl: 1[0-3] cross%-sections down 1[0-2][0-9] m.*area from its outline %(48 points%)'), 'survey logged')
+assert(bowl.profile.pitch_deg == 31, 'bowl pitch is the game\'s MaxSlopeAngle: ' .. bowl.profile.pitch_deg)
+assert(bowl.cover == 120 and not closed(7), 'deep bowl stays open')
+-- A bowl is judged by width, not by one lane: a thin band 30 m deep over a third of its width leaves it open;
+-- over all of it but a 5 m gully, it closes.
+local deep = snow_depth
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 and x < 100000 - 2000 then return 15 end return deep(x, y) end
+for _ = 1, 50 do pump(1, 0.01) end     -- (deep cover is read again after three refreshes)
+assert(not closed(7), 'thin over a third of the width: the bowl stays open')
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 and math.abs(x - 100000) > 200 then return 15 end return deep(x, y) end
+for _ = 1, 50 do pump(1, 0.01) end
+assert(closed(7) and logged('"Big Bowl" closed: thin snow'), 'a 5 m gully does not keep a bowl open')
+snow_depth = deep
+for _ = 1, 50 do pump(1, 0.01) end
+assert(not closed(7), 'reopens')
+snow_depth = function(x, y) if math.abs(y + 100000) < 1500 then return 15 end return deep(x, y) end
+for _ = 1, 50 do pump(1, 0.01) end
+assert(closed(7) and logged('"Big Bowl" closed: thin snow'), 'thin band right across closes the bowl')
+snow_depth = deep
+for _ = 1, 16 do pump(1, 0.1) end
+assert(not closed(7), 'bowl reopens once covered')
+-- `skipatrol bowls` logs how the game describes trails (type information only) and where each bowl's curve is.
+commands.skipatrol('skipatrol', {'bowls'})
+pump(1, 0.01)
+assert(logged('How the game describes a trail') and logged('bowl "Big Bowl": id 7, 1 curve'), 'bowl diagnostic')
 
 -- Blizzard rolls in: exposed runs close, the easy run and the player's closure don't change.
 game.weather, game.temperature = 3, -6
@@ -295,6 +361,7 @@ assert(closed(4), 'player closure still closed')
 snow_depth = function() return 120 end
 for _ = 1, 16 do pump(1, 0.1) end
 assert(not closed(5), 'thin run reopens once covered')
+assert(alerts[#alerts].location == 'Low Traverse' and alerts[#alerts].want:find('^Reopened by ski patrol'), 'reopening alerted')
 
 -- Grooming closes a run while the snowcat works.
 game.grooming[1] = true

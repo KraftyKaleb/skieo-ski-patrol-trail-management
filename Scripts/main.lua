@@ -12,7 +12,7 @@ local Native = require('patrol_native')
 local Store = require('patrol_store')
 local Support = require('modsupport')
 
-local VERSION = '0.2.0'
+local VERSION = '0.3.8'
 local source = debug.getinfo(1, 'S').source:match('^@(.*)$') or ''
 local SCRIPTS = source:match('^(.*[/\\])[^/\\]+$') or './'
 local ROOT = SCRIPTS:match('^(.*[/\\])Scripts[/\\]$') or SCRIPTS
@@ -76,7 +76,15 @@ local function signature(trail)
     for _, c in ipairs(trail.curves) do
         for _, p in ipairs(c) do parts[#parts + 1] = string.format('%d,%d,%d', p.x // 50, p.y // 50, p.z // 50) end
     end
-    return table.concat(parts, ';')
+    local bowl = trail.shape == 1 and trail.bowl
+    if bowl then
+        -- A bowl's curve is all zeros: its shape is its outline.
+        parts[#parts + 1] = 'bowl'
+        if bowl.center then parts[#parts + 1] = string.format('%d,%d', bowl.center.x // 50, bowl.center.y // 50) end
+        parts[#parts + 1] = tostring(bowl.radius and math.floor(bowl.radius / 50))
+        for _, p in ipairs(bowl.outline or {}) do parts[#parts + 1] = string.format('%d,%d', p.x // 50, p.y // 50) end
+    end
+    return (trail.shape == 1 and 'bowl:' or '') .. table.concat(parts, ';')
 end
 
 local function prepare(run, trail)
@@ -86,11 +94,23 @@ local function prepare(run, trail)
         -- leaves the run to be prepared again next time instead of half prepared for good.
         local line = Rules.polyline(trail.curves, 500)
         local profile = Rules.profile(line, Patrol.cfg.pitch_window_m)
-        local samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
-            {lanes = Patrol.cfg.snow_lane_points, edge_cm = Patrol.cfg.snow_edge_offset_m * 100})
+        local samples, survey
+        if trail.shape == 1 then
+            -- A bowl: its curve isn't where people ski. Its area is surveyed first, a little each check
+            -- (advance_surveys); until then it has no snow points, and its pitch is the curve's.
+            samples = {}
+            local bowl = trail.bowl or {}
+            survey = Rules.bowl_survey(trail.curves, {spacing_m = Patrol.cfg.snow_sample_spacing_m,
+                lane_m = math.max(2.5, Patrol.cfg.snow_lane_m), outline = bowl.outline, center = bowl.center,
+                radius = bowl.radius})
+        else
+            samples = Rules.sample_points(line, Patrol.cfg.snow_sample_spacing_m, Patrol.cfg.snow_stations,
+                {lanes = Patrol.cfg.snow_lane_points, edge_cm = Patrol.cfg.snow_edge_offset_m * 100})
+        end
         local top = line[1]
         for _, p in ipairs(line) do if p.z > top.z then top = p end end
         run.profile, run.samples, run.top = profile, samples, top
+        run.bowl, run.survey = trail.shape == 1 or nil, survey
         run.order = nil
         run.snow_map = nil
         run.cover, run.snow, run.next_cover = nil, nil, Patrol.tick
@@ -275,14 +295,17 @@ local function wanted(key)
     return false
 end
 
--- The order a run's points are read in: every fourth station first (a quick look at the whole run), the
--- rest after. A run whose quick look is deep enough is finished there.
+-- The order a run's points are read in: a quick look at the whole run first, the rest after. A run whose quick
+-- look is deep enough is finished there. The quick look takes cross-sections close enough together that any thin
+-- stretch long enough to close the run has one of them in it (every second one with the defaults: before
+-- 0.3.0 it was every fourth, 40 m apart, and a thin stretch of 20 to 30 m could fall between them).
 local function plan_reading(run)
     local last = 0
     for _, p in ipairs(run.samples) do last = math.max(last, p.station) end
+    local every = math.max(1, math.min(4, math.floor(Patrol.cfg.thin_stretch_m / Patrol.cfg.snow_sample_spacing_m)))
     local order, rest = {}, {}
     for i, p in ipairs(run.samples) do
-        if (p.station - 1) % 4 == 0 or p.station == last then order[#order + 1] = i else rest[#rest + 1] = i end
+        if (p.station - 1) % every == 0 or p.station == last then order[#order + 1] = i else rest[#rest + 1] = i end
     end
     run.coarse_n = #order
     for _, i in ipairs(rest) do order[#order + 1] = i end
@@ -298,10 +321,67 @@ local function stations_so_far(s, upto)
     for i, p in ipairs(run.samples) do
         if got[i] ~= nil then points[#points + 1] = p; rows[#rows + 1] = got[i] end
     end
-    return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100)
+    return Rules.stations(points, rows, Patrol.cfg.snow_lane_m * 100, run.bowl and Patrol.cfg.bowl_width_share or nil)
 end
 
+-- Bowls are surveyed before their snow can be read: the game is asked which points of a grid are inside the
+-- bowl (about 0.1 ms a question, a few hundred to a few thousand questions a bowl), until `budget_ms` is used.
+-- Done once per bowl shape. Returns the time used (ms).
+local function advance_surveys(budget_ms)
+    local started = os.clock()
+    local function used_ms() return (os.clock() - started) * 1000 end
+    local keys = {}
+    for k, run in pairs(Patrol.runs) do if run.survey then keys[#keys + 1] = k end end
+    if #keys == 0 then return 0 end
+    table.sort(keys)
+    local ask = {height = function(x, y) return Native.height(x, y) end}
+    for _, k in ipairs(keys) do
+        local run = Patrol.runs[k]
+        local job = run.survey
+        local id = run.trail.id
+        ask.inside = function(x, y) return Native.in_corridor(id, x, y, 0) end
+        local done = false
+        repeat
+            for _ = 1, 4 do
+                done = Rules.bowl_step(job, ask)
+                if done then break end
+            end
+        until done or used_ms() >= budget_ms
+        if not done then return used_ms() end
+        run.survey = nil
+        run.samples = job.samples
+        run.order = nil
+        run.snow_map, run.cover, run.snow, run.next_cover = nil, nil, nil, Patrol.tick
+        local heights = 0
+        for _, r in ipairs(job.rows) do if r.z then heights = heights + 1 end end
+        if #job.line >= 2 and heights == #job.line then
+            run.profile = Rules.profile(job.line, Patrol.cfg.pitch_window_m)
+            local top = job.line[1]
+            for _, p in ipairs(job.line) do if p.z > top.z then top = p end end
+            run.top = top
+            run.trail.pitch_deg = run.profile.pitch_deg
+        end
+        -- The game's own steepest slope of the bowl, where it has one, is the bowl's pitch.
+        local slope = run.trail.bowl and run.trail.bowl.slope
+        if slope and slope > 0 and slope < 90 then
+            run.profile.pitch_deg = slope
+            run.trail.pitch_deg = slope
+        end
+        local widest = 0
+        for _, r in ipairs(job.rows) do widest = math.max(widest, (r.last - r.first + 1) * job.lane) end
+        log(string.format('%s is a bowl: %d cross-sections down %.0f m, up to %.0f m across, %d snow points (%d questions to the game%s)',
+            name_of(run), #job.rows, run.profile.length_m, widest / 100, #job.samples, job.questions,
+            job.fallback and "; the game didn't say where the bowl is, so its width around its middle is used"
+                or (job.source and ('; area from its ' .. job.source) or '')))
+        -- Diagnostic (0.3.x): once a session, log what the bowl's curves are (as `skipatrol bowls` does).
+        if job.fallback and not Patrol.described_bowls then Patrol.described_bowls = true; Patrol.flags.describe = true end
+    end
+    return used_ms()
+end
+Patrol.advance_surveys = advance_surveys
+
 local function advance_sampling(refresh, frame_ms)
+    local survey_ms = advance_surveys((frame_ms or Patrol.cfg.snow_ms_per_tick) / 2)
     if not Patrol.cfg.thin_cover then Patrol.sampling = nil; return end
     -- Snow is read until snow_ms_per_tick of this check is used (twice that for two minutes after F10), so a fast
     -- PC reads more each check and a slow one less, and a check never takes long enough to be felt.
@@ -309,6 +389,7 @@ local function advance_sampling(refresh, frame_ms)
     local budget = Patrol.cfg.snow_points_per_tick
     local budget_ms = frame_ms or Patrol.cfg.snow_ms_per_tick
     if Patrol.snow_all_until and Patrol.tick < Patrol.snow_all_until then budget_ms = budget_ms * 2 end
+    budget_ms = budget_ms - survey_ms
     local started = os.clock()
     local function used_ms() return (os.clock() - started) * 1000 end
     while budget > 0 and used_ms() < budget_ms do
@@ -436,8 +517,9 @@ function Patrol.snow_map()
             end
             local snow = run.snow
             local segments = #(run.trail.curves or {})
-            log(string.format('  %s: %d segment%s read, best lane %s cm; cross-sections top to bottom: %s', name_of(run), segments,
-                segments == 1 and '' or 's', depth(run.cover), table.concat(parts, ' ')))
+            local what = run.bowl and string.format('bowl (a cross-section counts as the depth %.0f %% of its width has)', Patrol.cfg.bowl_width_share * 100) or string.format('%d segment%s read', segments, segments == 1 and '' or 's')
+            log(string.format('  %s: %s, %s %s cm; cross-sections top to bottom: %s', name_of(run), what, run.bowl and 'thinnest' or 'best lane',
+                depth(run.cover), table.concat(parts, ' ')))
             if snow and snow.thin_m > 0 then
                 log(string.format('    thin (below %.0f cm): %.0f m, from %.0f m to %.0f m down the run', Patrol.cfg.thin_close_cm,
                     snow.thin_m, snow.thin_from or 0, snow.thin_to or 0))
@@ -505,6 +587,23 @@ function Patrol.step()
     local flags = Patrol.flags
     Patrol.flags = {}
     if flags.snow_map and Patrol.clock and Patrol.runs then Patrol.snow_map() end
+    if flags.describe then
+        -- Diagnostic (`skipatrol bowls`): how the game describes trails, type information only.
+        log('How the game describes a trail (skipatrol bowls; names and kinds only, no values read):')
+        for _, line in ipairs(Native.describe_trail_type()) do log(line) end
+        for _, run in pairs(Patrol.runs or {}) do
+            if run.bowl then
+                local cs = run.trail.curves
+                log(string.format('  bowl %s: id %s, %d curve%s (the patrol\'s own copy)', name_of(run), tostring(run.trail.id),
+                    #cs, #cs == 1 and '' or 's'))
+                for i, c in ipairs(cs) do
+                    if i > 40 then log('    ...'); break end
+                    log(string.format('    curve %d: %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f, width %s to %s', i,
+                        c[1].x, c[1].y, c[1].z, c[2].x, c[2].y, c[2].z, c[3].x, c[3].y, c[3].z, tostring(c.w0), tostring(c.w1)))
+                end
+            end
+        end
+    end
     if flags.reload then Patrol.load_config(); log('settings reloaded') end
     if flags.enable ~= nil and flags.enable ~= Patrol.enabled then
         Patrol.enabled = flags.enable
@@ -640,6 +739,16 @@ function Patrol.step()
             if ok then
                 trail.disabled = action == 'close'
                 remember(name_of(run) .. ' ' .. message)
+                if Patrol.cfg.alerts then
+                    local what = message:gsub('^closed: ', 'Closed by ski patrol: '):gsub('^reopened: ', 'Reopened by ski patrol: ')
+                    local name = trail.name and trail.name ~= '' and trail.name or ('Run ' .. trail.id)
+                    local top = run.top or {}
+                    local shown, why = Native.alert(what, name, top.x, top.y, top.z)
+                    if not shown and not Patrol.alert_failed then
+                        Patrol.alert_failed = true
+                        log('in-game alerts unavailable: ' .. tostring(why))
+                    end
+                end
             else
                 log(string.format('could not %s %s: %s', action, name_of(run), tostring(failure)))
                 if action == 'close' then run.mem.owned, run.mem.reasons = false, {} else run.mem.owned = true end
@@ -824,6 +933,7 @@ local function command(parameters)
     elseif word == 'off' then Patrol.flags.enable = false
     elseif word == 'reload' then Patrol.flags.reload = true
     elseif word == 'report' then Patrol.flags.report = true
+    elseif word == 'bowls' then Patrol.flags.describe = true; return true
     else return false end
     Patrol.flags.report = true
     return true
